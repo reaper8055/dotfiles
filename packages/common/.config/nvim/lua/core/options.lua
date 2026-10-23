@@ -110,12 +110,12 @@ end
 vim.opt.shortmess:append({ I = true, c = true, S = true })
 
 -- Whitespace Visibility
-vim.opt.list = true
-vim.opt.listchars = {
-    tab = "» ",
-    trail = "·",
-    eol = "¬",
-}
+-- vim.opt.list = true
+-- vim.opt.listchars = {
+--     tab = "» ",
+--     trail = "·",
+--     eol = "¬",
+-- }
 
 -- UI Fill Characters (fold column, window boundaries, end-of-buffer)
 vim.opt.fillchars = {
@@ -145,7 +145,12 @@ vim.api.nvim_create_autocmd("ColorScheme", {
         vim.api.nvim_set_hl(0, "Pmenu", { link = "Normal" })
         vim.api.nvim_set_hl(0, "FloatBorder", { link = "Comment" })
         -- These default to fill groups (Pmenu/NormalFloat), not FloatBorder.
-        for _, group in ipairs({ "PmenuBorder", "BlinkCmpMenuBorder", "BlinkCmpDocBorder", "BlinkCmpSignatureHelpBorder" }) do
+        for _, group in ipairs({
+            "PmenuBorder",
+            "BlinkCmpMenuBorder",
+            "BlinkCmpDocBorder",
+            "BlinkCmpSignatureHelpBorder",
+        }) do
             vim.api.nvim_set_hl(0, group, { link = "FloatBorder" })
         end
     end,
@@ -153,3 +158,10 @@ vim.api.nvim_create_autocmd("ColorScheme", {
 
 -- Built-in colorscheme (ships with Neovim 0.12).
 vim.cmd.colorscheme("catppuccin")
+
+vim.keymap.set("n", "<leader>st", function()
+    vim.cmd.vnew()
+    vim.cmd.term()
+    vim.cmd.wincmd("J")
+    vim.api.nvim_win_set_height(0, 15)
+end)

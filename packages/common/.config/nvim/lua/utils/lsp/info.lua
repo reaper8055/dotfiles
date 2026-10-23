@@ -32,7 +32,12 @@ local function build(bufnr)
 
     section("Current buffer")
     local fname = vim.api.nvim_buf_get_name(bufnr)
-    add(("- Buffer %d: %s"):format(bufnr, fname == "" and "[No Name]" or vim.fn.fnamemodify(fname, ":~:.")))
+    add(
+        ("- Buffer %d: %s"):format(
+            bufnr,
+            fname == "" and "[No Name]" or vim.fn.fnamemodify(fname, ":~:.")
+        )
+    )
     add("- Filetype: " .. (ft == "" and "(none)" or ft))
     add(#attached > 0 and ok("Attached: " .. names(attached)) or warn("No clients attached"))
 
@@ -61,13 +66,13 @@ local function build(bufnr)
         local cmd = client.config.cmd
         add(("- %s (id: %d)"):format(client.name, client.id))
         add("  - Version: " .. (vim.tbl_get(client, "server_info", "version") or "?"))
-        add("  - Root: " .. (client.root_dir and vim.fn.fnamemodify(client.root_dir, ":~") or "(none)"))
+        add(
+            "  - Root: "
+                .. (client.root_dir and vim.fn.fnamemodify(client.root_dir, ":~") or "(none)")
+        )
         add("  - Command: " .. (type(cmd) == "table" and table.concat(cmd, " ") or "<function>"))
         add("  - Encoding: " .. client.offset_encoding)
-        add(
-            "  - Buffers: "
-                .. vim.iter(pairs(client.attached_buffers)):map(tostring):join(", ")
-        )
+        add("  - Buffers: " .. vim.iter(pairs(client.attached_buffers)):map(tostring):join(", "))
     end
 
     section("Enabled configurations")
@@ -87,10 +92,18 @@ local function build(bufnr)
     local log = vim.lsp.log
     local level = log.get_level()
     local level_name = log.levels[level]
-    add(level < log.levels.WARN and warn("Level: " .. level_name .. " (slow, large log)") or ("- Level: " .. level_name))
+    add(
+        level < log.levels.WARN and warn("Level: " .. level_name .. " (slow, large log)")
+            or ("- Level: " .. level_name)
+    )
     local path = log.get_filename()
     local stat = vim.uv.fs_stat(path)
-    add(("- File: %s (%d KB)"):format(vim.fn.fnamemodify(path, ":~"), stat and stat.size / 1000 or 0))
+    add(
+        ("- File: %s (%d KB)"):format(
+            vim.fn.fnamemodify(path, ":~"),
+            stat and stat.size / 1000 or 0
+        )
+    )
 
     return lines
 end
@@ -120,14 +133,23 @@ function M.open()
     local win = vim.api.nvim_open_win(
         buf,
         true,
-        vim.tbl_extend("force", layout(), { style = "minimal", title = " LSP Info ", title_pos = "center" })
+        vim.tbl_extend(
+            "force",
+            layout(),
+            { style = "minimal", title = " LSP Info ", title_pos = "center" }
+        )
     )
     -- After the window opens: the ftplugin sets window-local options (wrap etc.)
     -- on the current window.
     vim.bo[buf].filetype = "checkhealth"
 
     for _, key in ipairs({ "q", "<Esc>" }) do
-        vim.keymap.set("n", key, "<cmd>close<cr>", { buffer = buf, nowait = true, desc = "Close LSP info" })
+        vim.keymap.set(
+            "n",
+            key,
+            "<cmd>close<cr>",
+            { buffer = buf, nowait = true, desc = "Close LSP info" }
+        )
     end
 
     local group = vim.api.nvim_create_augroup("reaper-lsp-info", { clear = true })
