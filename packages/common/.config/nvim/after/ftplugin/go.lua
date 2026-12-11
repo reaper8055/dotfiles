@@ -46,7 +46,8 @@ vim.api.nvim_create_autocmd("BufWritePre", {
 -- apply directly -- wrapping them in a FileType autocmd here was both redundant
 -- and wrong ('pattern' matches the filetype name "go", never the glob "*.go").
 vim.opt_local.foldmethod = "expr"
-vim.opt_local.foldexpr = "v:lua.vim.treesitter.foldexpr()"
+-- 0.13: a Lua function skips the per-line v:lua round-trip (it reads v:lnum).
+vim.opt_local.foldexpr = vim.treesitter.foldexpr
 
 -- Without this, 'foldlevel' defaults to 0 and every go file opens fully folded.
 vim.opt_local.foldlevel = 99

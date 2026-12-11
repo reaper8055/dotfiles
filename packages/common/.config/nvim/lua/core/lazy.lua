@@ -34,6 +34,8 @@ vim.opt.termguicolors = true
 -- Disabling netrw so that 'oil' can take it's place
 vim.g.loaded_netrw = 1
 vim.g.loaded_netrwPlugin = 1
+-- 0.13's built-in directory browser (:help dir) is separate from netrw.
+vim.g.loaded_nvim_dir_plugin = 1
 
 local installed, lazy = pcall(require, "lazy")
 if not installed then return end

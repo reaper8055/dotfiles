@@ -53,7 +53,8 @@ return {
 
                 -- Enable treesitter-based indentation (except yaml)
                 if ft ~= "yaml" then
-                    vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+                    -- 0.13: a Lua function skips the per-line v:lua round-trip.
+                    vim.bo[buf].indentexpr = ts.indentexpr
                 end
             end,
         })

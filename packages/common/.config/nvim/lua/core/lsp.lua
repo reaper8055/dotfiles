@@ -115,7 +115,7 @@ vim.api.nvim_create_autocmd("LspDetach", {
     group = vim.api.nvim_create_augroup("reaper-lsp-detach", { clear = true }),
     callback = function(event)
         vim.lsp.buf.clear_references()
-        vim.api.nvim_clear_autocmds({ group = highlight_augroup, buffer = event.buf })
+        vim.api.nvim_clear_autocmds({ group = highlight_augroup, buf = event.buf })
     end,
 })
 
@@ -191,16 +191,16 @@ vim.api.nvim_create_autocmd("LspAttach", {
         -- Document highlighting setup
         if client and client.server_capabilities.documentHighlightProvider then
             -- clear existing autocmds for this specific buffer to avoid duplicates
-            vim.api.nvim_clear_autocmds({ group = highlight_augroup, buffer = bufnr })
+            vim.api.nvim_clear_autocmds({ group = highlight_augroup, buf = bufnr })
 
             vim.api.nvim_create_autocmd({ "CursorHold", "CursorHoldI" }, {
-                buffer = bufnr,
+                buf = bufnr,
                 group = highlight_augroup,
                 callback = vim.lsp.buf.document_highlight,
             })
 
             vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
-                buffer = bufnr,
+                buf = bufnr,
                 group = highlight_augroup,
                 callback = vim.lsp.buf.clear_references,
             })

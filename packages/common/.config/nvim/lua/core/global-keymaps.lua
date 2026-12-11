@@ -31,6 +31,13 @@ map("n", "<C-j>", "<C-w>j", "Move focus to lower split window")
 map("n", "<C-k>", "<C-w>k", "Move focus to upper split window")
 map("n", "<C-l>", "<C-w>l", "Move focus to right split window")
 
+-- Multicursor (0.13): Q adds cursors and CTRL-L is the built-in way to clear
+-- them, but <C-l> is window navigation above (and in vim-tmux-navigator), so
+-- clearing gets its own key.
+map("n", "<leader>mc", function()
+    vim.api.nvim_buf_clear_namespace(0, vim.api.nvim_create_namespace("nvim.multicursor"), 0, -1)
+end, "Clear multicursors in buffer")
+
 -- Window Resizing
 map("n", "<C-A-k>", "<cmd>resize +2<cr>", "Expand window height by 2 rows")
 map("n", "<C-A-j>", "<cmd>resize -2<cr>", "Shrink window height by 2 rows")

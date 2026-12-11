@@ -1,7 +1,8 @@
-vim.api.nvim_create_autocmd("TextYankPost", {
-    desc = "Highlight when yanking (copying) text",
+-- vim.hl.on_yank() is deprecated in 0.13; hl_op() also handles TextPutPost.
+vim.api.nvim_create_autocmd({ "TextYankPost", "TextPutPost" }, {
+    desc = "Highlight yanked and pasted text",
     group = vim.api.nvim_create_augroup("reaper-highlight-yank", { clear = true }),
-    callback = function() vim.hl.on_yank() end,
+    callback = function() vim.hl.hl_op() end,
 })
 
 vim.api.nvim_create_autocmd("FileType", {
@@ -11,38 +12,20 @@ vim.api.nvim_create_autocmd("FileType", {
 
 vim.api.nvim_create_autocmd("CmdwinEnter", {
     callback = function()
-        local opts = { buffer = true, noremap = true }
-
-        -- Word motions
-        vim.keymap.set("n", "w", "w", opts)
-        vim.keymap.set("n", "b", "b", opts)
-        vim.keymap.set("n", "e", "e", opts)
-        vim.keymap.set("n", "W", "W", opts)
-        vim.keymap.set("n", "B", "B", opts)
-        vim.keymap.set("n", "E", "E", opts)
-
-        -- Line navigation
-        vim.keymap.set("n", "$", "$", opts)
-        vim.keymap.set("n", "0", "0", opts)
-        vim.keymap.set("n", "^", "^", opts)
-
-        -- Vertical motions
-        vim.keymap.set("n", "j", "j", opts)
-        vim.keymap.set("n", "k", "k", opts)
-        vim.keymap.set("n", "gg", "gg", opts)
-        vim.keymap.set("n", "G", "G", opts)
-
-        -- Character find/till
-        vim.keymap.set("n", "f", "f", opts)
-        vim.keymap.set("n", "F", "F", opts)
-        vim.keymap.set("n", "t", "t", opts)
-        vim.keymap.set("n", "T", "T", opts)
-        vim.keymap.set("n", ";", ";", opts)
-        vim.keymap.set("n", ",", ",", opts)
-
-        -- Paragraph motions
-        vim.keymap.set("n", "{", "{", opts)
-        vim.keymap.set("n", "}", "}", opts)
+        -- Restore plain motions in the cmdwin, shadowing global overrides such
+        -- as the j/k/gg/G wrappers in core/view-port.lua. Each key maps to
+        -- itself, so this is a loop rather than 0.13's list-of-lhs form (that
+        -- shares one rhs across every key). 0.13 made cmdwin a normal buffer;
+        -- if q: behaves without this block, it can go.
+        for _, key in ipairs({
+            "w", "b", "e", "W", "B", "E", -- word motions
+            "$", "0", "^", -- line navigation
+            "j", "k", "gg", "G", -- vertical motions
+            "f", "F", "t", "T", ";", ",", -- character find/till
+            "{", "}", -- paragraph motions
+        }) do
+            vim.keymap.set("n", key, key, { buffer = true, noremap = true })
+        end
     end,
 })
 
