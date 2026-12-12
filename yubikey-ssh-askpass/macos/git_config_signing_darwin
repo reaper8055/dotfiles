@@ -1,0 +1,6 @@
+# Included from ~/.config/github/git_config_signing on personal macOS machines.
+[gpg "ssh"]
+    program = ~/.local/libexec/yubikey-git-ssh-sign
+
+[core]
+    sshCommand = /opt/homebrew/bin/ssh

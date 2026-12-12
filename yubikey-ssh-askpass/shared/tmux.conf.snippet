@@ -1,0 +1,4 @@
+# Reference snippet for ~/.config/tmux/tmux.conf (Linux local <-> remote agent live-switch).
+# Insert BEFORE the bottom `run '.../tpm'` line when promoting into packages/common/.config/tmux/tmux.conf.
+set-option -ga update-environment " SSH_CONNECTION WAYLAND_DISPLAY"
+if-shell "test -x ~/.local/libexec/yubikey-tmux-sync" "set-hook -g client-attached 'run-shell \"~/.local/libexec/yubikey-tmux-sync #{session_id}\"' ; set-hook -g session-created 'run-shell \"~/.local/libexec/yubikey-tmux-sync #{session_id}\"'"

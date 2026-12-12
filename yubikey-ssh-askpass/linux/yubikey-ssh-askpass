@@ -1,0 +1,2398 @@
+#!/usr/bin/python3 -I
+"""
+Cross-compositor Linux system-modal SSH_ASKPASS helper for YubiKey FIDO2 keys.
+
+Single-file deployment with isolated mode (-I) is intentional: prevents PATH,
+PYTHONPATH, PYTHONHOME, and user-site .pth code execution before line 1 and
+avoids git-worktree __pycache__ pollution when symlinked into ~/.local/libexec/.
+
+Backends (auto-dispatched, fail-closed, zero hardcoded color themes):
+  Tier 1 (GNOME Wayland & X11): Direct Gcr.SystemPrompt -> org.gnome.keyring.SystemPrompter
+      (native Mutter compositor ModalDialog / Main.pushModal; follows GNOME Shell theme)
+  Tier 2 (Non-GNOME Wayland - Sway, Hyprland, KDE, River): GtkLayerShell
+      (per-monitor Layer.OVERLAY shields with exclusive_zone=-1 + KeyboardMode.EXCLUSIVE;
+       follows Ghostty theme/font dynamically or native GTK theme)
+  Tier 3 (Non-GNOME X11 - i3, XFCE, bspwm): Per-monitor override-redirect POPUP shields
+      + synchronous t=0ms Gdk.Seat.grab(ALL) before enabling PIN entry (fail-closed)
+"""
+
+from __future__ import annotations
+
+import os
+import resource
+import signal
+import sys
+
+
+def bootstrap_pre_import_hardening() -> None:
+    """Arm core-dump, SIGPIPE, early fail-closed SIGTERM, FD cleanup, and -I isolation BEFORE heavy imports."""
+    sys.dont_write_bytecode = True
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError):
+        pass
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    # Fail-closed early SIGTERM: only SSH_ASKPASS_PROMPT=none expects exit 0 during ~15ms pre-flight
+    signal.signal(
+        signal.SIGTERM,
+        lambda _s, _f: os._exit(0 if os.environ.get("SSH_ASKPASS_PROMPT", "").lower() == "none" else 1),
+    )
+
+    preserve_fd = -1
+    if len(sys.argv) >= 3 and sys.argv[1] == "--watch-sk-helper":
+        raw_wfd = os.environ.get("_YUBIKEY_WATCH_FD", "")
+        if raw_wfd.isdigit():
+            cand_fd = int(raw_wfd)
+            if cand_fd >= 3:
+                preserve_fd = cand_fd
+
+    # Snapshot /proc/self/fd BEFORE iterating so we close inherited fds >= 3 cleanly on Linux
+    proc_fd = "/proc/self/fd"
+    if os.path.isdir(proc_fd):
+        try:
+            open_fds = [int(name) for name in os.listdir(proc_fd) if name.isdigit()]
+        except OSError:
+            open_fds = list(range(3, 1024))
+        for fd in open_fds:
+            if fd >= 3 and fd != preserve_fd:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    else:
+        # Non-Linux fallback (e.g. macOS test runner): mark CLOEXEC without closing libSystem internal fds
+        for fd in range(3, 256):
+            if fd != preserve_fd:
+                try:
+                    os.set_inheritable(fd, False)
+                except OSError:
+                    pass
+
+    # If invoked manually via `python3 script` without -I, re-exec in isolated mode immediately
+    if not getattr(sys.flags, "isolated", 0):
+        if preserve_fd >= 3:
+            try:
+                os.set_inheritable(preserve_fd, True)
+            except OSError:
+                pass
+        os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__), *sys.argv[1:]])
+
+    if preserve_fd >= 3:
+        try:
+            os.set_inheritable(preserve_fd, False)
+        except OSError:
+            pass
+
+
+# Must run immediately at top of script before importing heavier stdlib modules
+if __name__ == "__main__":
+    bootstrap_pre_import_hardening()
+
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+if TYPE_CHECKING:
+    from typing import Protocol
+
+    class _GtkMonitor(Protocol):
+        def get_geometry(self) -> Any: ...
+
+
+# ---------------------------------------------------------------------------
+# Constants, Diagnostics & Modes
+# ---------------------------------------------------------------------------
+
+TRUSTED_CALLER_PREFIXES = (
+    "/usr/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+    "/opt/homebrew/Cellar/openssh/",
+    "/opt/homebrew/opt/openssh/",
+    "/nix/store/",
+    "/run/current-system/sw/",
+)
+
+TRUSTED_SK_HELPER_PREFIXES = (
+    "/usr/lib/openssh/",
+    "/usr/lib64/openssh/",
+    "/usr/lib/ssh/",  # Arch Linux OpenSSH ssh-sk-helper location
+    "/usr/libexec/",
+    "/opt/homebrew/Cellar/openssh/",
+    "/opt/homebrew/opt/openssh/",
+    "/nix/store/",
+    "/run/current-system/sw/",
+)
+
+MAX_CONFIG_BYTES = 262_144
+MAX_PROMPT_BYTES = 4_096
+WATCH_PIPE_ENV_KEY = "_YUBIKEY_WATCH_FD"
+MIN_TIMEOUT_SEC = 1
+MAX_TIMEOUT_SEC = 120
+SAFE_FONT_RE = re.compile(r"^[A-Za-z0-9 _+.-]{1,80}$")
+
+# Strictly anchored OpenSSH 10.x local prompt templates (anti-phishing)
+RE_TOUCH = re.compile(
+    r"^Confirm user presence for key ((?:ED25519-SK|ECDSA-SK)(?:-CERT)?)(?: (SHA256:[A-Za-z0-9+/=]{1,128}))?\s*$",
+    re.IGNORECASE,
+)
+RE_FIDO_PIN = re.compile(
+    r"^Enter PIN (and confirm user presence )?for ((?:ED25519-SK|ECDSA-SK)(?:-CERT)?) key(?: (SHA256:[A-Za-z0-9+/=]{1,128}))?:\s*$",
+    re.IGNORECASE,
+)
+RE_AUTH_PIN = re.compile(r"^Enter PIN for authenticator:\s*$")
+RE_CONFIRM_LINE1 = re.compile(r"^Allow use of key (.*)\?$")
+RE_CONFIRM_LINE2 = re.compile(r"^Key fingerprint (SHA256:[A-Za-z0-9+/=]{1,128})\.$")
+RE_SOFT_PASS = re.compile(r"^(?:Enter passphrase(?:\s+for\b.*|:)|Bad passphrase, try again for .+:)\s*$")
+RE_LOCAL_PIN = re.compile(r"^Enter PIN for (?:CA key|'[^'\n]+'):\s*$")
+
+
+def _log_err(msg: str) -> None:
+    """Emit concise, secret-free failure diagnostics strictly to stderr."""
+    try:
+        sys.stderr.write(f"[yubikey-ssh-askpass] {msg}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+class PromptMode(str, Enum):
+    TOUCH = "touch"
+    WATCH = "watch"
+    CONFIRM = "confirm"
+    PIN = "pin"
+
+    @property
+    def is_touch_wait(self) -> bool:
+        return self in (PromptMode.TOUCH, PromptMode.WATCH)
+
+    @property
+    def sigterm_exit_code(self) -> int:
+        """Only OpenSSH notify_complete() (touch/watch) exits 0 on SIGTERM; confirm/pin fail closed."""
+        return 0 if self.is_touch_wait else 1
+
+
+def sigterm_exit_code(mode: PromptMode | str) -> int:
+    pm = mode if isinstance(mode, PromptMode) else PromptMode(mode)
+    return pm.sigterm_exit_code
+
+
+# ---------------------------------------------------------------------------
+# Prompt Clamping, Bidi/Control Sanitization & Caller Attestation
+# ---------------------------------------------------------------------------
+
+def sanitize_prompt_text(raw: str, max_utf8_bytes: int = MAX_PROMPT_BYTES) -> str:
+    """Clamp prompt to <=4KB UTF-8, normalize CRLF->LF, and strip Bidi/C0/C1 control chars."""
+    bounded = raw.encode("utf-8", errors="replace")[:max_utf8_bytes].decode("utf-8", errors="ignore")
+    normalized = bounded.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    for ch in normalized:
+        cp = ord(ch)
+        if ch == "\n":
+            out.append(ch)
+            continue
+        if cp < 0x20 or (0x7F <= cp <= 0x9F):
+            continue
+        if (
+            (0x202A <= cp <= 0x202E)
+            or (0x2066 <= cp <= 0x2069)
+            or cp in (0x200E, 0x200F, 0x061C, 0x2028, 0x2029)
+        ):
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _read_proc_exe_raw(pid: int) -> Optional[str]:
+    if pid <= 1 or not Path("/proc").is_dir():
+        return None
+    try:
+        exe = os.readlink(Path("/proc") / str(pid) / "exe")
+        if exe.endswith(" (deleted)"):
+            exe = exe[: -len(" (deleted)")]
+        return exe
+    except OSError:
+        return None
+
+
+def _read_verified_proc_exe(
+    pid: int,
+    allowed_uids: tuple[int, ...],
+    prefixes: tuple[str, ...],
+) -> Optional[str]:
+    if pid <= 1 or not Path("/proc").is_dir():
+        return None
+    proc_dir = Path("/proc") / str(pid)
+    try:
+        st = proc_dir.stat()
+        if st.st_uid not in allowed_uids:
+            return None
+        exe = _read_proc_exe_raw(pid)
+        if exe is None or not any(exe.startswith(pref) for pref in prefixes):
+            return None
+        return exe
+    except OSError:
+        return None
+
+
+def is_trusted_openssh_caller(ppid: int, cli_mode: bool) -> bool:
+    # Always reject direct outbound `ssh` parent even if YUBIKEY_ASKPASS_CLI=1 leaked into shell env
+    raw_exe = _read_proc_exe_raw(ppid)
+    if raw_exe is not None and os.path.basename(raw_exe) == "ssh":
+        return False
+    if cli_mode:
+        return True
+    exe = _read_verified_proc_exe(ppid, (os.getuid(), 0), TRUSTED_CALLER_PREFIXES)
+    if exe is None:
+        return False
+    return os.path.basename(exe) in ("ssh-agent", "ssh-add", "ssh-keygen")
+
+
+@dataclass(frozen=True)
+class ParsedPrompt:
+    raw: str
+    key_type: Optional[str]
+    key_comment: Optional[str]
+    fingerprint: Optional[str]
+    context_line: Optional[str]
+    requires_touch_after_pin: bool
+    is_pin_prompt: bool
+    is_authenticator_pin: bool
+    is_confirm_prompt: bool
+    is_trusted_local_prompt: bool
+    is_hardware_fido_key: bool
+    is_untrusted_prompt: bool
+
+    @property
+    def is_trusted_hardware_prompt(self) -> bool:
+        return self.is_hardware_fido_key
+
+    @classmethod
+    def parse(
+        cls,
+        raw: str,
+        trusted_caller: bool = False,
+        is_synthesized_fallback: bool = False,
+    ) -> "ParsedPrompt":
+        sanitized = sanitize_prompt_text(raw)
+        # Split strictly on '\n' WITHOUT dropping leading blank lines so '^' anchors to byte 0
+        raw_lines = sanitized.split("\n")
+        first_line = raw_lines[0] if raw_lines else ""
+
+        matched_local = False
+        matched_hardware = False
+        confirm_prompt = False
+        key_type: Optional[str] = None
+        key_comment: Optional[str] = None
+        fingerprint: Optional[str] = None
+        requires_touch = False
+        is_pin = False
+        is_auth_pin = False
+        extra_source_lines: list[str] = []
+
+        if trusted_caller:
+            m = RE_TOUCH.match(first_line)
+            if m:
+                matched_local = True
+                matched_hardware = True
+                key_type = m.group(1).upper()
+                fingerprint = m.group(2) or None
+                extra_source_lines = raw_lines[1:]
+            else:
+                m = RE_FIDO_PIN.match(first_line)
+                if m:
+                    matched_local = True
+                    matched_hardware = True
+                    is_pin = True
+                    requires_touch = bool(m.group(1))
+                    key_type = m.group(2).upper()
+                    fingerprint = m.group(3) or None
+                    extra_source_lines = raw_lines[1:]
+                elif RE_AUTH_PIN.match(first_line):
+                    matched_local = True
+                    matched_hardware = True
+                    is_pin = True
+                    is_auth_pin = True
+                else:
+                    m1 = RE_CONFIRM_LINE1.match(first_line)
+                    m2 = RE_CONFIRM_LINE2.match(raw_lines[1]) if len(raw_lines) >= 2 else None
+                    if m1 and m2:
+                        # OpenSSH ssh-agent.c:confirm_key passes id->comment on line 1 (NEVER key type)
+                        # and verified fingerprint strictly on line 2.
+                        matched_local = True
+                        confirm_prompt = True
+                        raw_comment = m1.group(1).strip()
+                        key_comment = raw_comment if raw_comment else "(no comment)"
+                        fingerprint = m2.group(1)
+                        extra_source_lines = raw_lines[2:]
+                    elif RE_SOFT_PASS.match(first_line):
+                        matched_local = True
+                    elif RE_LOCAL_PIN.match(first_line):
+                        matched_local = True
+                        is_pin = True
+                    elif is_synthesized_fallback:
+                        matched_local = True
+                        lower = first_line.lower()
+                        matched_hardware = "-sk" in lower
+                        if "pin" in lower and "passphrase" not in lower:
+                            is_pin = True
+
+        context_line: Optional[str] = None
+        if extra_source_lines:
+            extra = [ln.strip() for ln in extra_source_lines if ln.strip()]
+            context_line = " • ".join(extra) if extra else None
+
+        return cls(
+            raw=sanitized,
+            key_type=key_type if matched_local else None,
+            key_comment=key_comment if matched_local else None,
+            fingerprint=fingerprint if matched_local else None,
+            context_line=context_line,
+            requires_touch_after_pin=matched_hardware and requires_touch,
+            is_pin_prompt=matched_local and is_pin,
+            is_authenticator_pin=matched_hardware and is_auth_pin,
+            is_confirm_prompt=matched_local and confirm_prompt,
+            is_trusted_local_prompt=matched_local,
+            is_hardware_fido_key=matched_hardware,
+            is_untrusted_prompt=not matched_local,
+        )
+
+
+@dataclass(frozen=True)
+class PromptCopy:
+    """Single source of truth for UI copy across Tier 1 (GCR) and Tiers 2/3 (GTK)."""
+
+    title: str
+    subtitle: str
+    gcr_message: str
+    badge_primary: Optional[str]
+    badge_suffix: str
+    placeholder: Optional[str]
+    hint: str
+    cancel_label: str
+    primary_label: Optional[str]
+    gcr_continue_label: str
+    is_danger: bool
+
+    @classmethod
+    def from_parsed(cls, mode: PromptMode, parsed: ParsedPrompt) -> "PromptCopy":
+        if parsed.key_type:
+            badge_primary: Optional[str] = parsed.key_type
+            badge_suffix = "•  OpenSSH FIDO2"
+        elif parsed.key_comment:
+            badge_primary = parsed.key_comment
+            badge_suffix = "•  OpenSSH Agent Confirm"
+        else:
+            badge_primary = None
+            badge_suffix = "•  OpenSSH Key"
+
+        if mode.is_touch_wait:
+            hint = "Input locked • Touch sensor or press Esc"
+            cancel_label = "Cancel"
+            primary_label = None
+            placeholder = None
+        elif mode == PromptMode.CONFIRM:
+            hint = "Return allow • Esc deny"
+            cancel_label = "Deny"
+            primary_label = "Allow"
+            placeholder = None
+        else:
+            hint = "Secure modal • Esc cancels"
+            cancel_label = "Cancel"
+            primary_label = "Submit" if parsed.is_untrusted_prompt else "Unlock"
+            if parsed.is_untrusted_prompt:
+                placeholder = "Enter password (NOT YubiKey PIN)…"
+            elif parsed.is_pin_prompt:
+                placeholder = "Enter YubiKey PIN…"
+            else:
+                placeholder = "Enter passphrase…"
+
+        if parsed.is_untrusted_prompt:
+            return cls(
+                title="Untrusted / Remote Prompt",
+                subtitle="Not a local YubiKey PIN request — do NOT enter your YubiKey PIN",
+                gcr_message="Not a local YubiKey PIN request — do NOT enter your YubiKey PIN",
+                badge_primary=None,
+                badge_suffix=badge_suffix,
+                placeholder=placeholder,
+                hint=hint,
+                cancel_label=cancel_label,
+                primary_label=primary_label,
+                gcr_continue_label="Submit" if mode == PromptMode.PIN else (primary_label or "Continue"),
+                is_danger=True,
+            )
+
+        if mode.is_touch_wait:
+            return cls(
+                title="Touch your YubiKey",
+                subtitle="Waiting for physical user presence to authorize SSH",
+                gcr_message="Touch your YubiKey",
+                badge_primary=badge_primary,
+                badge_suffix=badge_suffix,
+                placeholder=None,
+                hint=hint,
+                cancel_label="Cancel",
+                primary_label=None,
+                gcr_continue_label="Waiting for touch…",
+                is_danger=False,
+            )
+
+        if mode == PromptMode.CONFIRM:
+            return cls(
+                title="Authorize SSH Key",
+                subtitle="Confirm use of this SSH identity",
+                gcr_message="Allow use of SSH key?",
+                badge_primary=badge_primary,
+                badge_suffix=badge_suffix,
+                placeholder=None,
+                hint=hint,
+                cancel_label="Deny",
+                primary_label="Allow",
+                gcr_continue_label="Allow",
+                is_danger=False,
+            )
+
+        title = "YubiKey PIN Required" if parsed.is_pin_prompt else "SSH Passphrase Required"
+        if parsed.requires_touch_after_pin:
+            subtitle = "Enter PIN — physical touch will follow"
+        elif parsed.is_authenticator_pin:
+            subtitle = "Enter your FIDO2 authenticator PIN"
+        else:
+            subtitle = "Unlock SSH identity to continue"
+        return cls(
+            title=title,
+            subtitle=subtitle,
+            gcr_message="Enter YubiKey PIN" if parsed.is_pin_prompt else "Enter SSH passphrase",
+            badge_primary=badge_primary,
+            badge_suffix=badge_suffix,
+            placeholder=placeholder,
+            hint=hint,
+            cancel_label="Cancel",
+            primary_label="Unlock",
+            gcr_continue_label="Unlock",
+            is_danger=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pure Launch Argument / Environment Parser
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class LaunchConfig:
+    mode: PromptMode
+    prompt_text: str
+    is_synthesized_fallback: bool
+    cli_mode: bool
+    watched_ppid: int
+    check_direct_ppid: bool
+    timeout_sec: int
+    agent_pid_arg: Optional[int]
+    watch_prompt_fd: Optional[int]
+
+
+@dataclass(frozen=True)
+class LaunchDecision:
+    action: str  # "self_test" | "invalid_args" | "early_exit" | "run_modal"
+    exit_code: int = 0
+    error_message: str = ""
+    config: Optional[LaunchConfig] = None
+
+
+def parse_launch_decision(argv: list[str], env: dict[str, str], orig_ppid: int) -> LaunchDecision:
+    args = argv[1:]
+    cli_mode = env.get("YUBIKEY_ASKPASS_CLI") == "1"
+    has_askpass_prompt_env = "SSH_ASKPASS_PROMPT" in env
+
+    # M3: Gate --self-test strictly behind YUBIKEY_ASKPASS_CLI=1 (never triggered by OpenSSH argv[1])
+    if cli_mode and not has_askpass_prompt_env and args == ["--self-test"]:
+        return LaunchDecision(action="self_test")
+
+    mode = PromptMode.PIN
+    prompt_text = ""
+    timeout_override: Optional[int] = None
+    agent_pid_arg: Optional[int] = None
+    watch_prompt_fd: Optional[int] = None
+
+    if not has_askpass_prompt_env and args and args[0] == "--watch-sk-helper" and len(args) >= 2:
+        mode = PromptMode.WATCH
+        try:
+            agent_pid_arg = int(args[1])
+        except ValueError:
+            return LaunchDecision(action="early_exit", exit_code=0)
+        if agent_pid_arg <= 1:
+            return LaunchDecision(action="early_exit", exit_code=0)
+        raw_fd = env.get(WATCH_PIPE_ENV_KEY, "")
+        if raw_fd.isdigit() and int(raw_fd) >= 3:
+            watch_prompt_fd = int(raw_fd)
+    else:
+        if cli_mode:
+            i = 0
+            saw_timeout = False
+            found_prompt = False
+            while i < len(args):
+                if args[i] == "--timeout":
+                    saw_timeout = True
+                    if i + 1 >= len(args):
+                        return LaunchDecision(
+                            action="invalid_args",
+                            exit_code=2,
+                            error_message="Missing integer value for --timeout",
+                        )
+                    try:
+                        timeout_override = max(MIN_TIMEOUT_SEC, min(int(args[i + 1]), MAX_TIMEOUT_SEC))
+                    except ValueError:
+                        return LaunchDecision(
+                            action="invalid_args",
+                            exit_code=2,
+                            error_message="Invalid integer value for --timeout",
+                        )
+                    i += 2
+                else:
+                    prompt_text = args[i]
+                    found_prompt = True
+                    break
+            if saw_timeout and not found_prompt:
+                return LaunchDecision(
+                    action="invalid_args",
+                    exit_code=2,
+                    error_message="Missing prompt argument after --timeout",
+                )
+        else:
+            prompt_text = args[0] if args else ""
+
+        hint = env.get("SSH_ASKPASS_PROMPT", "").lower()
+        if hint == "none":
+            mode = PromptMode.TOUCH
+        elif hint == "confirm":
+            mode = PromptMode.CONFIRM
+        else:
+            mode = PromptMode.PIN
+
+    if mode == PromptMode.WATCH:
+        is_synthesized_fallback = False
+    else:
+        is_synthesized_fallback = not prompt_text.strip()
+        if is_synthesized_fallback:
+            prompt_text = {
+                PromptMode.TOUCH: "Confirm user presence for key ED25519-SK",
+                PromptMode.WATCH: "Confirm user presence for key ED25519-SK",
+                PromptMode.CONFIRM: "Allow use of SSH key?",
+                PromptMode.PIN: "Enter passphrase or PIN:",
+            }[mode]
+
+    if mode == PromptMode.WATCH:
+        assert agent_pid_arg is not None
+        watched_ppid = agent_pid_arg
+        check_direct = False
+        default_timeout = 35
+    else:
+        if orig_ppid <= 1:
+            return LaunchDecision(action="early_exit", exit_code=1)
+        watched_ppid = orig_ppid
+        check_direct = True
+        default_timeout = 65 if mode == PromptMode.PIN else 35
+
+    return LaunchDecision(
+        action="run_modal",
+        config=LaunchConfig(
+            mode=mode,
+            prompt_text=prompt_text,
+            is_synthesized_fallback=is_synthesized_fallback,
+            cli_mode=cli_mode,
+            watched_ppid=watched_ppid,
+            check_direct_ppid=check_direct,
+            timeout_sec=timeout_override or default_timeout,
+            agent_pid_arg=agent_pid_arg,
+            watch_prompt_fd=watch_prompt_fd,
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Safe Non-Blocking File Reader & Dynamic Ghostty Theme Resolver
+# ---------------------------------------------------------------------------
+
+def is_valid_theme_name(name: str) -> bool:
+    if not name or len(name) > 128 or name.startswith("."):
+        return False
+    if any(bad in name for bad in ("/", "\\", "..", "\0")):
+        return False
+    return True
+
+
+def _read_small_regular_file(path: Path, max_bytes: int = MAX_CONFIG_BYTES) -> Optional[str]:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_uid not in (os.getuid(), 0):
+            return None
+        if st.st_size < 0 or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            total += len(data)
+            if total > max_bytes:
+                return None
+            chunks.append(data)
+        raw_bytes = b"".join(chunks)
+        # Reject binary files containing NUL bytes while allowing non-ASCII text comments
+        if b"\x00" in raw_bytes:
+            return None
+        return raw_bytes.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _detect_system_prefer_dark() -> bool:
+    gtk_theme = os.environ.get("GTK_THEME", "")
+    if gtk_theme:
+        lower = gtk_theme.lower()
+        if ":light" in lower:
+            return False
+        if ":dark" in lower:
+            return True
+    try:
+        from gi.repository import Gio, GLib  # type: ignore
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "Read",
+            GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme")),
+            None,
+            Gio.DBusCallFlags.NONE,
+            250,
+            None,
+        )
+        val = res.unpack()[0]
+        if isinstance(val, int):
+            if val == 2:
+                return False
+            if val == 1:
+                return True
+    except Exception:
+        pass
+    return True
+
+
+@dataclass(frozen=True)
+class ResolvedTheme:
+    background: Optional[str]
+    surface: Optional[str]
+    foreground: Optional[str]
+    secondary: Optional[str]
+    border: Optional[str]
+    accent: Optional[str]
+    accent_text: Optional[str]
+    hardware_accent: Optional[str]
+    danger: Optional[str]
+    font_family: Optional[str]
+    source: str
+
+
+def _parse_hex(raw: Optional[str]) -> Optional[tuple[int, int, int]]:
+    if not raw:
+        return None
+    s = raw.strip().lstrip("#")
+    if len(s) != 6:
+        return None
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return None
+
+
+def _fmt_hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def _blend(a: tuple[int, int, int], b: tuple[int, int, int], frac: float) -> tuple[int, int, int]:
+    return (
+        int(round(a[0] + (b[0] - a[0]) * frac)),
+        int(round(a[1] + (b[1] - a[1]) * frac)),
+        int(round(a[2] + (b[2] - a[2]) * frac)),
+    )
+
+
+def _luminance(rgb: tuple[int, int, int]) -> float:
+    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+
+
+def _parse_ghostty_file(path: Path) -> Optional[tuple[dict[str, str], dict[int, str], Optional[str]]]:
+    text = _read_small_regular_file(path)
+    if text is None:
+        return None
+    values: dict[str, str] = {}
+    palette: dict[int, str] = {}
+    first_font: Optional[str] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        if key == "palette":
+            if "=" in val:
+                idx_s, hex_s = val.split("=", 1)
+                try:
+                    palette[int(idx_s.strip())] = hex_s.strip()
+                except ValueError:
+                    pass
+        elif key == "font-family":
+            if first_font is None and val:
+                first_font = val
+        elif key and val:
+            values[key] = val
+    return values, palette, first_font
+
+
+def _resolve_conditional_theme(raw: str, prefer_dark: bool = True) -> str:
+    if "dark:" not in raw and "light:" not in raw:
+        return raw
+    wanted = "dark:" if prefer_dark else "light:"
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    for part in parts:
+        if part.startswith(wanted):
+            return part[len(wanted):].strip()
+    if parts:
+        first = parts[0]
+        return first.split(":", 1)[1].strip() if ":" in first else first
+    return raw
+
+
+def resolve_ghostty_theme(
+    config_override: Optional[Path] = None,
+    extra_theme_dirs: Optional[list[Path]] = None,
+    cli_mode: bool = False,
+    prefer_dark: Optional[bool] = None,
+) -> ResolvedTheme:
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    raw_candidates: list[Path] = []
+    if config_override is not None:
+        raw_candidates.append(config_override)
+    if cli_mode:
+        env_cfg = os.environ.get("GHOSTTY_CONFIG_PATH")
+        if env_cfg:
+            raw_candidates.append(Path(env_cfg))
+    raw_candidates.extend([
+        xdg_config / "ghostty" / "config",
+        Path.home() / ".config" / "ghostty" / "config",
+    ])
+    candidates = _dedupe_paths(raw_candidates)
+
+    direct_values: dict[str, str] = {}
+    direct_palette: dict[int, str] = {}
+    font_family: Optional[str] = None
+    theme_name: Optional[str] = None
+
+    for cfg in candidates:
+        parsed = _parse_ghostty_file(cfg)
+        if parsed is not None:
+            direct_values, direct_palette, font_family = parsed
+            theme_name = direct_values.get("theme")
+            break
+
+    if theme_name:
+        is_dark_pref = _detect_system_prefer_dark() if prefer_dark is None else prefer_dark
+        theme_name = _resolve_conditional_theme(theme_name, prefer_dark=is_dark_pref)
+
+    theme_values: dict[str, str] = {}
+    theme_palette: dict[int, str] = {}
+    source_name = "System"
+
+    if theme_name and is_valid_theme_name(theme_name):
+        raw_dirs: list[Path] = []
+        if extra_theme_dirs:
+            raw_dirs.extend(extra_theme_dirs)
+        raw_dirs.extend([
+            xdg_config / "ghostty" / "themes",
+            Path.home() / ".config" / "ghostty" / "themes",
+            Path.home() / ".local" / "share" / "ghostty" / "themes",
+            Path("/usr/share/ghostty/themes"),
+            Path("/usr/local/share/ghostty/themes"),
+        ])
+        for tdir in _dedupe_paths(raw_dirs):
+            parsed = _parse_ghostty_file(tdir / theme_name)
+            if parsed is not None:
+                theme_values, theme_palette, _ = parsed
+                source_name = theme_name
+                break
+
+    theme_values.update(direct_values)
+    theme_palette.update(direct_palette)
+
+    bg_rgb = _parse_hex(theme_values.get("background"))
+    fg_rgb = _parse_hex(theme_values.get("foreground"))
+
+    # Sanitize font_family strictly against CSS injection
+    safe_font = font_family if (font_family and SAFE_FONT_RE.match(font_family)) else None
+
+    if bg_rgb is not None and fg_rgb is not None:
+        is_dark = _luminance(bg_rgb) < 0.5
+        surface_rgb = _blend(bg_rgb, fg_rgb, 0.08 if is_dark else 0.06)
+        border_rgb = _parse_hex(theme_palette.get(8)) or _blend(bg_rgb, fg_rgb, 0.22)
+        accent_rgb = (
+            _parse_hex(theme_palette.get(4))
+            or _parse_hex(theme_values.get("cursor-color"))
+            or fg_rgb
+        )
+        hw_rgb = (
+            _parse_hex(theme_palette.get(6))
+            or _parse_hex(theme_palette.get(2))
+            or accent_rgb
+        )
+        # Never fall back danger color to accent_rgb — anti-phishing alerts MUST stand out red
+        danger_rgb = _parse_hex(theme_palette.get(1)) or (204, 51, 51)
+        accent_text_rgb = _blend(bg_rgb, (0, 0, 0), 0.25) if _luminance(accent_rgb) > 0.45 else (255, 255, 255)
+        secondary_rgb = _blend(fg_rgb, bg_rgb, 0.28)
+        return ResolvedTheme(
+            background=_fmt_hex(bg_rgb),
+            surface=_fmt_hex(surface_rgb),
+            foreground=_fmt_hex(fg_rgb),
+            secondary=_fmt_hex(secondary_rgb),
+            border=_fmt_hex(border_rgb),
+            accent=_fmt_hex(accent_rgb),
+            accent_text=_fmt_hex(accent_text_rgb),
+            hardware_accent=_fmt_hex(hw_rgb),
+            danger=_fmt_hex(danger_rgb),
+            font_family=safe_font,
+            source=source_name if source_name != "System" else "Ghostty",
+        )
+
+    # Pure GTK system theme fallback (zero hardcoded hex colors)
+    return ResolvedTheme(
+        background=None,
+        surface=None,
+        foreground=None,
+        secondary=None,
+        border=None,
+        accent=None,
+        accent_text=None,
+        hardware_accent=None,
+        danger=None,
+        font_family=safe_font,
+        source="System",
+    )
+
+
+def build_gtk_css(theme: ResolvedTheme) -> str:
+    """Build CSS from sanitized Ghostty theme values, or minimal structural CSS inheriting GTK colors."""
+    safe_font = theme.font_family if (theme.font_family and SAFE_FONT_RE.match(theme.font_family)) else None
+    font_rule = f'font-family: "{safe_font}", monospace;' if safe_font else ""
+    if theme.background and theme.foreground:
+        return f"""
+        .yk-shield {{
+            background-color: rgba(0, 0, 0, 0.52);
+        }}
+        .yk-card {{
+            background-color: {theme.background};
+            color: {theme.foreground};
+            border: 1.5px solid {theme.border};
+            border-radius: 14px;
+            padding: 22px 24px;
+            {font_rule}
+        }}
+        .yk-card-danger {{
+            border: 2px solid {theme.danger};
+        }}
+        .yk-title {{
+            font-size: 16px;
+            font-weight: bold;
+            color: {theme.foreground};
+        }}
+        .yk-title-danger {{
+            color: {theme.danger};
+        }}
+        .yk-subtitle {{
+            font-size: 12px;
+            color: {theme.secondary};
+        }}
+        .yk-pill {{
+            background-color: {theme.surface};
+            border: 1px solid {theme.border};
+            border-radius: 9px;
+            padding: 10px 12px;
+        }}
+        .yk-badge {{
+            font-size: 11px;
+            font-weight: bold;
+            color: {theme.hardware_accent};
+        }}
+        .yk-fp {{
+            font-size: 12px;
+            color: {theme.foreground};
+        }}
+        .yk-entry {{
+            background-color: {theme.surface};
+            color: {theme.foreground};
+            border: 1.5px solid {theme.accent};
+            border-radius: 8px;
+            padding: 8px 10px;
+            font-size: 14px;
+        }}
+        .yk-entry-danger {{
+            border: 1.5px solid {theme.danger};
+        }}
+        .yk-hint {{
+            font-size: 10.5px;
+            color: {theme.secondary};
+        }}
+        .yk-btn-cancel {{
+            background-image: none;
+            background-color: {theme.surface};
+            color: {theme.foreground};
+            border: 1px solid {theme.border};
+            border-radius: 8px;
+            padding: 7px 18px;
+        }}
+        .yk-btn-primary {{
+            background-image: none;
+            background-color: {theme.accent};
+            color: {theme.accent_text};
+            border: 1px solid {theme.accent};
+            border-radius: 8px;
+            padding: 7px 18px;
+            font-weight: bold;
+        }}
+        .yk-btn-danger {{
+            background-image: none;
+            background-color: {theme.danger};
+            color: {theme.accent_text};
+            border: 1px solid {theme.danger};
+            border-radius: 8px;
+            padding: 7px 18px;
+            font-weight: bold;
+        }}
+        """
+
+    # Unmodified GTK system theme classes (uses semantic @borders / @error_color; zero hardcoded hex)
+    return f"""
+    .yk-shield {{
+        background-color: rgba(0, 0, 0, 0.52);
+    }}
+    .yk-card {{
+        border-radius: 14px;
+        padding: 22px 24px;
+        {font_rule}
+    }}
+    .yk-card-danger {{
+        border: 2px solid @error_color;
+    }}
+    .yk-title {{
+        font-size: 16px;
+        font-weight: bold;
+    }}
+    .yk-title-danger {{
+        color: @error_color;
+    }}
+    .yk-subtitle {{
+        font-size: 12px;
+        opacity: 0.75;
+    }}
+    .yk-pill {{
+        border-radius: 9px;
+        padding: 10px 12px;
+        border: 1px solid @borders;
+    }}
+    .yk-badge {{
+        font-size: 11px;
+        font-weight: bold;
+    }}
+    .yk-fp {{
+        font-size: 12px;
+    }}
+    .yk-entry-danger {{
+        border: 1.5px solid @error_color;
+    }}
+    .yk-hint {{
+        font-size: 10.5px;
+        opacity: 0.72;
+    }}
+    """
+
+
+# ---------------------------------------------------------------------------
+# Race-Safe /proc Sibling ssh-sk-helper Discovery (Trusted Prefix + starttime)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SkHelperTarget:
+    pid: int
+    ppid: int
+    starttime: int
+
+
+def _inspect_proc_sk_helper(pid: int, expected_ppid: int, expected_uid: int) -> Optional[SkHelperTarget]:
+    exe = _read_verified_proc_exe(pid, (expected_uid,), TRUSTED_SK_HELPER_PREFIXES)
+    if exe is None or not exe.endswith("/ssh-sk-helper"):
+        return None
+    try:
+        stat_text = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
+        rparen = stat_text.rfind(")")
+        if rparen == -1:
+            return None
+        fields = stat_text[rparen + 2:].split()
+        if len(fields) < 20:
+            return None
+        state = fields[0]
+        ppid = int(fields[1])
+        starttime = int(fields[19])
+        if ppid != expected_ppid or state in ("Z", "X", "x"):
+            return None
+        return SkHelperTarget(pid=pid, ppid=ppid, starttime=starttime)
+    except (OSError, ValueError):
+        return None
+
+
+def find_live_sk_helper(parent_pid: int) -> Optional[SkHelperTarget]:
+    if parent_pid <= 1 or not Path("/proc").is_dir():
+        return None
+    uid = os.getuid()
+    self_pid = os.getpid()
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid <= 1 or pid == self_pid:
+                continue
+            target = _inspect_proc_sk_helper(pid, parent_pid, uid)
+            if target is not None:
+                return target
+    except OSError:
+        pass
+    return None
+
+
+def is_same_live_sk_helper(target: SkHelperTarget) -> bool:
+    cur = _inspect_proc_sk_helper(target.pid, target.ppid, os.getuid())
+    return cur is not None and cur.starttime == target.starttime
+
+
+def terminate_sibling_sk_helper(mode: PromptMode, orig_ppid: int, latched: Optional[SkHelperTarget]) -> None:
+    if mode == PromptMode.TOUCH:
+        if orig_ppid <= 1 or os.getppid() != orig_ppid:
+            return
+        target = find_live_sk_helper(orig_ppid)
+        if target is not None and os.getppid() == orig_ppid and is_same_live_sk_helper(target):
+            try:
+                os.kill(target.pid, signal.SIGTERM)
+            except OSError:
+                pass
+    elif mode == PromptMode.WATCH:
+        if latched is not None and is_same_live_sk_helper(latched):
+            try:
+                os.kill(latched.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Unified Exit Lifecycle, Async-Signal-Safe Self-Pipe & Watchdogs
+# ---------------------------------------------------------------------------
+
+class LifecycleController:
+    def __init__(self, mode: PromptMode, orig_ppid: int, latched: Optional[SkHelperTarget]) -> None:
+        self.mode = mode
+        self.orig_ppid = orig_ppid
+        self.latched = latched
+        self.ui_active = False
+        self.exiting = False
+        self._lock = threading.Lock()
+        self.on_shutdown: Optional[Callable[[int, bool], None]] = None
+        self._sig_r: int = -1
+        self._sig_w: int = -1
+
+    def arm_signals_and_watchdogs(self, watched_ppid: int, check_direct_ppid: bool, timeout_sec: int) -> None:
+        sig_r, sig_w = os.pipe()
+        os.set_inheritable(sig_r, False)
+        os.set_inheritable(sig_w, False)
+        os.set_blocking(sig_w, False)
+        self._sig_r = sig_r
+        self._sig_w = sig_w
+
+        # Pre-spawned daemon thread handles signals off the main thread (zero GMutex/Lock deadlock)
+        def _signal_reader() -> None:
+            while True:
+                try:
+                    data = os.read(sig_r, 16)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                signum = data[0]
+                if signum == signal.SIGTERM:
+                    code = self.mode.sigterm_exit_code
+                    is_cancel = False
+                else:
+                    code = 1
+                    is_cancel = True
+                self.request_exit(code, is_explicit_cancel=is_cancel)
+                return
+
+        threading.Thread(target=_signal_reader, daemon=True).start()
+
+        def _sig_handler(signum: int, _frame: object) -> None:
+            try:
+                os.write(sig_w, bytes([signum & 0xFF]))
+            except OSError:
+                pass
+
+        signal.signal(signal.SIGTERM, _sig_handler)
+        signal.signal(signal.SIGINT, _sig_handler)
+        signal.signal(signal.SIGHUP, _sig_handler)
+
+        clamped_timeout = max(MIN_TIMEOUT_SEC, min(timeout_sec, MAX_TIMEOUT_SEC))
+
+        def _watchdog() -> None:
+            deadline = time.monotonic() + clamped_timeout
+            while True:
+                time.sleep(0.5)
+                if watched_ppid > 1:
+                    if check_direct_ppid and os.getppid() != watched_ppid:
+                        self.request_exit(1, is_explicit_cancel=False)
+                        return
+                    try:
+                        os.kill(watched_ppid, 0)
+                    except ProcessLookupError:
+                        self.request_exit(1, is_explicit_cancel=False)
+                        return
+                    except PermissionError:
+                        pass
+                if time.monotonic() >= deadline:
+                    self.request_exit(1, is_explicit_cancel=False)
+                    return
+
+        threading.Thread(target=_watchdog, daemon=True).start()
+
+    def close_signal_pipe(self) -> None:
+        for attr in ("_sig_r", "_sig_w"):
+            fd = getattr(self, attr)
+            if fd >= 0:
+                setattr(self, attr, -1)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def request_exit(self, code: int, is_explicit_cancel: bool) -> None:
+        """Single serialized exit path for UI actions, Esc, watch poller, D-Bus, signals, and watchdogs."""
+        with self._lock:
+            if self.exiting:
+                return
+            self.exiting = True
+            ui_was_active = self.ui_active
+            cb = self.on_shutdown
+
+        if is_explicit_cancel:
+            terminate_sibling_sk_helper(self.mode, self.orig_ppid, self.latched)
+
+        if not ui_was_active or cb is None:
+            self.close_signal_pipe()
+            os._exit(code)
+
+        # Hard 100ms kernel-level bound so OpenSSH notify_complete() waitpid NEVER stalls
+        threading.Thread(target=lambda: (time.sleep(0.10), os._exit(code)), daemon=True).start()
+        try:
+            cb(code, is_explicit_cancel)
+        except Exception:
+            os._exit(code)
+
+
+def start_sk_helper_watch_poll(
+    mode: PromptMode,
+    latched: Optional[SkHelperTarget],
+    lifecycle: LifecycleController,
+    glib_mod: Any,
+) -> None:
+    if mode != PromptMode.WATCH or latched is None:
+        return
+
+    def _poll() -> bool:
+        if not is_same_live_sk_helper(latched):
+            lifecycle.request_exit(0, is_explicit_cancel=False)
+            return False
+        return True
+
+    glib_mod.timeout_add(50, _poll)
+
+
+# ---------------------------------------------------------------------------
+# systemd --user Display Env Import, Watcher Pipe/Spawn & PIN Emission
+# ---------------------------------------------------------------------------
+
+def import_systemd_display_env() -> None:
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        return
+    wanted = {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS"}
+
+    try:
+        from gi.repository import Gio, GLib  # type: ignore
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", ("org.freedesktop.systemd1.Manager", "Environment")),
+            None,
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        )
+        for entry in res.unpack()[0]:
+            if "=" in entry:
+                k, v = entry.split("=", 1)
+                if k in wanted and not os.environ.get(k):
+                    os.environ[k] = v
+        if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+            return
+    except Exception:
+        pass
+
+    systemctl_bin = "/usr/bin/systemctl"
+    if os.path.isfile(systemctl_bin) and os.access(systemctl_bin, os.X_OK):
+        try:
+            out = subprocess.check_output(
+                [systemctl_bin, "--user", "show-environment"],
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+                text=True,
+            )
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    if k in wanted and not os.environ.get(k):
+                        os.environ[k] = v
+        except Exception:
+            pass
+
+
+def read_watch_prompt_pipe(fd: int) -> Optional[str]:
+    """Read bounded prompt text from an inherited anonymous pipe fd (S_ISFIFO, non-blocking, <=4KB)."""
+    if fd < 3:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISFIFO(st.st_mode):
+            return None
+        os.set_blocking(fd, False)
+        chunks: list[bytes] = []
+        total = 0
+        while total < MAX_PROMPT_BYTES:
+            try:
+                data = os.read(fd, min(1024, MAX_PROMPT_BYTES - total))
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+        if not chunks:
+            return None
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def spawn_detached_watcher(agent_pid: int, prompt: str) -> None:
+    script = os.path.realpath(sys.argv[0])
+    try:
+        r_fd, w_fd = os.pipe()
+    except OSError as exc:
+        _log_err(f"pipe() failed while spawning post-PIN touch watcher: {exc.strerror}")
+        return
+
+    try:
+        os.set_blocking(w_fd, False)
+        payload = prompt.encode("utf-8", errors="replace")[:MAX_PROMPT_BYTES]
+        view = memoryview(payload)
+        off = 0
+        while off < len(payload):
+            try:
+                n = os.write(w_fd, view[off:])
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if n <= 0:
+                break
+            off += n
+    finally:
+        try:
+            os.close(w_fd)
+        except OSError:
+            pass
+
+    # Allowlisted environment (strips LD_*, PYTHONPATH, YUBIKEY_*, SSH_ASKPASS_PROMPT)
+    allow = (
+        "HOME", "USER", "LOGNAME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP",
+        "DBUS_SESSION_BUS_ADDRESS",
+    )
+    env = {"PATH": "/usr/bin:/bin", WATCH_PIPE_ENV_KEY: str(r_fd)}
+    for k in allow:
+        v = os.environ.get(k)
+        if v is not None:
+            env[k] = v
+    try:
+        subprocess.Popen(
+            [sys.executable, "-I", script, "--watch-sk-helper", str(agent_pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            pass_fds=(r_fd,),
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as exc:
+        _log_err(f"failed to spawn post-PIN touch watcher: {exc.strerror}")
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+
+def emit_pin_and_close_stdout(
+    pin: str,
+    parsed: ParsedPrompt,
+    orig_ppid: int,
+    trusted_caller: bool = False,
+    cli_mode: bool = False,
+    out_fd: int = 1,
+    close_out_fd: bool = True,
+) -> bool:
+    """Writes PIN via mutable bytearray loop, zeroes buffer in finally, closes out_fd cleanly."""
+    buf = bytearray(pin.encode("utf-8"))
+    buf.append(0x0A)
+    write_ok = False
+    try:
+        view = memoryview(buf)
+        off = 0
+        total = len(buf)
+        while off < total:
+            try:
+                n = os.write(out_fd, view[off:])
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if n <= 0:
+                break
+            off += n
+        write_ok = (off == total)
+    finally:
+        for i in range(len(buf)):
+            buf[i] = 0
+
+    if close_out_fd:
+        try:
+            devnull = os.open("/dev/null", os.O_WRONLY)
+            try:
+                os.dup2(devnull, out_fd)
+            finally:
+                if devnull != out_fd:
+                    os.close(devnull)
+        except OSError:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+
+    if not write_ok:
+        _log_err("broken pipe or short write emitting PIN to stdout")
+        return False
+
+    if parsed.requires_touch_after_pin and trusted_caller and not cli_mode and orig_ppid > 1:
+        spawn_detached_watcher(orig_ppid, parsed.raw)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Sleep / Screen-Lock D-Bus Cancel Observers
+# ---------------------------------------------------------------------------
+
+def attach_sleep_lock_monitors(lifecycle: LifecycleController) -> list[tuple[Any, int]]:
+    subs: list[tuple[Any, int]] = []
+    try:
+        from gi.repository import Gio  # type: ignore
+
+        def _on_sleep(_conn: Any, _sender: Any, _path: Any, _iface: Any, _sig: Any, params: Any, *_args: Any) -> None:
+            if bool(params.unpack()[0]):
+                lifecycle.request_exit(1, is_explicit_cancel=True)
+
+        sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        sid = sys_bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_sleep,
+        )
+        subs.append((sys_bus, sid))
+    except Exception:
+        pass
+
+    try:
+        from gi.repository import Gio  # type: ignore
+
+        def _on_lock(_conn: Any, _sender: Any, _path: Any, _iface: Any, _sig: Any, params: Any, *_args: Any) -> None:
+            if bool(params.unpack()[0]):
+                lifecycle.request_exit(1, is_explicit_cancel=True)
+
+        sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        for iface, path in (
+            ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+            ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+        ):
+            sid = sess_bus.signal_subscribe(
+                None,
+                iface,
+                "ActiveChanged",
+                path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_lock,
+            )
+            subs.append((sess_bus, sid))
+    except Exception:
+        pass
+
+    return subs
+
+
+# ---------------------------------------------------------------------------
+# Tier 1: GNOME Gcr.SystemPrompt (Compositor ModalDialog / Main.pushModal)
+# ---------------------------------------------------------------------------
+
+def has_gnome_system_prompter() -> bool:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    if "GNOME" not in desktop:
+        return False
+    try:
+        from gi.repository import Gio  # type: ignore
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Gio.Variant("(s)", ("org.gnome.keyring.SystemPrompter",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
+
+
+@dataclass
+class _GcrOutcome:
+    code: Optional[int] = None
+    fallback: bool = False
+
+
+class GcrPromptRunner:
+    def __init__(
+        self,
+        mode: PromptMode,
+        parsed: ParsedPrompt,
+        copy: PromptCopy,
+        lifecycle: LifecycleController,
+        latched: Optional[SkHelperTarget],
+        trusted_caller: bool,
+        cli_mode: bool,
+        gcr_mod: Any,
+        gio_mod: Any,
+        glib_mod: Any,
+    ) -> None:
+        self.mode = mode
+        self.parsed = parsed
+        self.copy = copy
+        self.lifecycle = lifecycle
+        self.latched = latched
+        self.trusted_caller = trusted_caller
+        self.cli_mode = cli_mode
+        self.Gcr = gcr_mod
+        self.Gio = gio_mod
+        self.GLib = glib_mod
+        self.loop = glib_mod.MainLoop()
+        self.cancellable = gio_mod.Cancellable()
+        self.outcome = _GcrOutcome()
+        self.prompt: Any = None
+
+    def _shutdown(self, code: int, _is_cancel: bool) -> None:
+        self.outcome.code = code
+
+        def _idle_close() -> bool:
+            self.cancellable.cancel()
+            if self.prompt is not None:
+                try:
+                    self.prompt.close_async(None, lambda _s, _r: (self.loop.quit(), os._exit(code)), None)
+                    return False
+                except Exception:
+                    pass
+            self.loop.quit()
+            os._exit(code)
+            return False
+
+        self.GLib.idle_add(_idle_close)
+
+    def _configure_prompt(self, prompt: Any) -> None:
+        prompt.set_title(self.copy.title)
+        prompt.set_message(self.copy.gcr_message)
+        prompt.set_continue_label(self.copy.gcr_continue_label)
+        prompt.set_cancel_label(self.copy.cancel_label)
+
+        if self.copy.is_danger:
+            prompt.set_description(self.parsed.raw.strip())
+            return
+
+        desc_parts: list[str] = []
+        if self.parsed.is_trusted_local_prompt and self.copy.badge_primary:
+            header = f"{self.copy.badge_primary}  {self.copy.badge_suffix}"
+            if self.parsed.fingerprint:
+                desc_parts.append(f"{header}\n{self.parsed.fingerprint}")
+            else:
+                desc_parts.append(header)
+            if self.parsed.context_line:
+                desc_parts.append(self.parsed.context_line)
+        else:
+            desc_parts.append(self.parsed.raw.strip())
+
+        if self.mode.is_touch_wait:
+            desc_parts.append("\nWaiting for physical touch…")
+        elif self.mode == PromptMode.PIN and self.parsed.requires_touch_after_pin:
+            desc_parts.append("Physical touch will follow after PIN.")
+        prompt.set_description("\n".join(desc_parts))
+
+    def _ask_confirm_loop(self, prompt: Any) -> None:
+        def _on_confirm(_src: Any, res: Any) -> None:
+            try:
+                reply = prompt.confirm_finish(res)
+            except self.GLib.Error:
+                self.lifecycle.request_exit(1, is_explicit_cancel=True)
+                return
+
+            if self.mode.is_touch_wait:
+                if reply == self.Gcr.PromptReply.CONTINUE:
+                    # User accidentally hit Enter/Space during touch wait: keep modal alive
+                    self._ask_confirm_loop(prompt)
+                else:
+                    self.lifecycle.request_exit(1, is_explicit_cancel=True)
+            else:
+                if reply == self.Gcr.PromptReply.CONTINUE:
+                    self.lifecycle.request_exit(0, is_explicit_cancel=False)
+                else:
+                    self.lifecycle.request_exit(1, is_explicit_cancel=True)
+
+        prompt.confirm_async(self.cancellable, _on_confirm)
+
+    def _on_password(self, _src: Any, res: Any) -> None:
+        try:
+            pw = self.prompt.password_finish(res)
+        except self.GLib.Error:
+            self.lifecycle.request_exit(1, is_explicit_cancel=True)
+            return
+        if pw is None:
+            self.lifecycle.request_exit(1, is_explicit_cancel=True)
+            return
+        ok = emit_pin_and_close_stdout(
+            pw,
+            self.parsed,
+            self.lifecycle.orig_ppid,
+            trusted_caller=self.trusted_caller,
+            cli_mode=self.cli_mode,
+        )
+        self.lifecycle.request_exit(0 if ok else 1, is_explicit_cancel=False)
+
+    def _on_opened(self, _src: Any, res: Any) -> None:
+        try:
+            prompt = self.Gcr.SystemPrompt.open_finish(res)
+        except self.GLib.Error:
+            self.outcome.fallback = True
+            self.loop.quit()
+            return
+
+        self.prompt = prompt
+        self._configure_prompt(prompt)
+        start_sk_helper_watch_poll(self.mode, self.latched, self.lifecycle, self.GLib)
+
+        if self.mode in (PromptMode.TOUCH, PromptMode.WATCH, PromptMode.CONFIRM):
+            self._ask_confirm_loop(prompt)
+        else:
+            prompt.password_async(self.cancellable, self._on_password)
+
+    def run(self) -> Optional[int]:
+        self.lifecycle.on_shutdown = self._shutdown
+        self.lifecycle.ui_active = True
+        self.Gcr.SystemPrompt.open_async(25, self.cancellable, self._on_opened)
+        self.loop.run()
+
+        if self.outcome.fallback:
+            self.lifecycle.ui_active = False
+            self.lifecycle.on_shutdown = None
+            return None
+        return self.outcome.code if self.outcome.code is not None else 1
+
+
+def run_gcr_backend(
+    mode: PromptMode,
+    parsed: ParsedPrompt,
+    copy: PromptCopy,
+    lifecycle: LifecycleController,
+    latched: Optional[SkHelperTarget],
+    trusted_caller: bool,
+    cli_mode: bool,
+) -> Optional[int]:
+    """Returns exit code if Gcr.SystemPrompt handled the prompt, or None to trigger fallback."""
+    import gi  # type: ignore
+
+    gcr_loaded = False
+    for ver in ("4", "3"):
+        try:
+            gi.require_version("Gcr", ver)
+            gcr_loaded = True
+            break
+        except ValueError:
+            continue
+    if not gcr_loaded:
+        return None
+
+    from gi.repository import Gcr, Gio, GLib  # type: ignore
+
+    return GcrPromptRunner(
+        mode, parsed, copy, lifecycle, latched, trusted_caller, cli_mode, Gcr, Gio, GLib
+    ).run()
+
+
+# ---------------------------------------------------------------------------
+# Tier 2 (GtkLayerShell Wayland) & Tier 3 (X11 Seat Grab) — Unified Controller
+# ---------------------------------------------------------------------------
+
+class GtkModalController:
+    def __init__(
+        self,
+        mode: PromptMode,
+        parsed: ParsedPrompt,
+        copy: PromptCopy,
+        theme: ResolvedTheme,
+        lifecycle: LifecycleController,
+        latched: Optional[SkHelperTarget],
+        trusted_caller: bool,
+        cli_mode: bool,
+        gtk_mod: Any,
+        gdk_mod: Any,
+        glib_mod: Any,
+        layer_shell: Any,
+        display: Any,
+        is_x11: bool,
+    ) -> None:
+        self.mode = mode
+        self.parsed = parsed
+        self.copy = copy
+        self.theme = theme
+        self.lifecycle = lifecycle
+        self.latched = latched
+        self.trusted_caller = trusted_caller
+        self.cli_mode = cli_mode
+        self.Gtk = gtk_mod
+        self.Gdk = gdk_mod
+        self.GLib = glib_mod
+        self.layer_shell = layer_shell
+        self.display = display
+        self.is_x11 = is_x11
+
+        self.primary_win: Any = None
+        self.primary_mon: Any = None
+        self.secondary_shields: list[Any] = []
+        self.entry: Any = None
+        self.grab_acquired: bool = layer_shell is not None
+        self.grab_attempts: int = 0
+        self.grab_armed: bool = False
+
+    def _shutdown(self, code: int, _is_cancel: bool) -> None:
+        def _idle_exit() -> bool:
+            try:
+                seat = self.display.get_default_seat()
+                if seat is not None:
+                    seat.ungrab()
+            except Exception:
+                pass
+            os._exit(code)
+            return False
+
+        self.GLib.idle_add(_idle_exit)
+
+    def _install_css(self) -> None:
+        css_provider = self.Gtk.CssProvider()
+        try:
+            css_provider.load_from_data(build_gtk_css(self.theme).encode("utf-8"))
+            screen = self.Gdk.Screen.get_default()
+            if screen is not None:
+                self.Gtk.StyleContext.add_provider_for_screen(
+                    screen, css_provider, self.Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+        except Exception:
+            pass
+
+    def _submit_pin(self, *_args: Any) -> None:
+        if self.entry is None or not self.grab_acquired:
+            return
+        pw = self.entry.get_text()
+        self.entry.set_text("")
+        ok = emit_pin_and_close_stdout(
+            pw,
+            self.parsed,
+            self.lifecycle.orig_ppid,
+            trusted_caller=self.trusted_caller,
+            cli_mode=self.cli_mode,
+        )
+        self.lifecycle.request_exit(0 if ok else 1, is_explicit_cancel=False)
+
+    def _build_card(self) -> Any:
+        Gtk = self.Gtk
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.get_style_context().add_class("yk-card")
+        if self.copy.is_danger:
+            card.get_style_context().add_class("yk-card-danger")
+        card.set_size_request(460, -1)
+
+        lbl_title = Gtk.Label(label=self.copy.title, xalign=0.0)
+        lbl_title.get_style_context().add_class("yk-title")
+        if self.copy.is_danger:
+            lbl_title.get_style_context().add_class("yk-title-danger")
+        lbl_sub = Gtk.Label(label=self.copy.subtitle, xalign=0.0)
+        lbl_sub.set_line_wrap(True)
+        lbl_sub.get_style_context().add_class("yk-subtitle")
+        card.pack_start(lbl_title, False, False, 0)
+        card.pack_start(lbl_sub, False, False, 0)
+
+        pill = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        pill.get_style_context().add_class("yk-pill")
+        if self.parsed.is_trusted_local_prompt and self.copy.badge_primary:
+            badge = Gtk.Label(label=f"{self.copy.badge_primary}  {self.copy.badge_suffix}", xalign=0.0)
+            badge.set_ellipsize(3)  # Pango.EllipsizeMode.END
+            badge.get_style_context().add_class("yk-badge")
+            pill.pack_start(badge, False, False, 0)
+            if self.parsed.fingerprint:
+                fp = Gtk.Label(label=self.parsed.fingerprint, xalign=0.0)
+                fp.set_selectable(False)
+                fp.get_style_context().add_class("yk-fp")
+                pill.pack_start(fp, False, False, 0)
+            if self.parsed.context_line:
+                ctx = Gtk.Label(label=self.parsed.context_line, xalign=0.0)
+                ctx.set_line_wrap(True)
+                ctx.get_style_context().add_class("yk-subtitle")
+                pill.pack_start(ctx, False, False, 0)
+        else:
+            raw_lbl = Gtk.Label(label=self.parsed.raw.strip(), xalign=0.0)
+            raw_lbl.set_line_wrap(True)
+            raw_lbl.get_style_context().add_class("yk-fp")
+            pill.pack_start(raw_lbl, False, False, 0)
+        card.pack_start(pill, False, False, 0)
+
+        if self.mode == PromptMode.PIN:
+            entry = Gtk.Entry()
+            entry.set_visibility(False)
+            entry.set_invisible_char("•")
+            entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+            for prop, val in (("im-module", "gtk-im-context-simple"), ("enable-emoji-completion", False)):
+                try:
+                    entry.set_property(prop, val)
+                except Exception:
+                    pass
+            # H5: Block middle-click PRIMARY paste (button 2) and right-click GtkMenu grab drop (button 3)
+            entry.connect("button-press-event", lambda _w, ev: ev.button in (2, 3))
+            entry.connect("popup-menu", lambda *_: True)
+
+            if self.is_x11:
+                # Keep entry disabled until X11 seat.grab() succeeds (prevents pre-grab plaintext leaks)
+                entry.set_sensitive(False)
+                entry.set_editable(False)
+                entry.set_placeholder_text("Securing keyboard grab…")
+            else:
+                entry.set_placeholder_text(self.copy.placeholder or "")
+            entry.get_style_context().add_class("yk-entry")
+            if self.copy.is_danger:
+                entry.get_style_context().add_class("yk-entry-danger")
+            entry.connect("activate", self._submit_pin)
+            self.entry = entry
+            card.pack_start(entry, False, False, 0)
+
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        lbl_hint = Gtk.Label(label=self.copy.hint, xalign=0.0)
+        lbl_hint.get_style_context().add_class("yk-hint")
+        footer.pack_start(lbl_hint, True, True, 0)
+
+        btn_cancel = Gtk.Button(label=self.copy.cancel_label)
+        btn_cancel.get_style_context().add_class("yk-btn-cancel")
+        btn_cancel.connect("clicked", lambda *_: self.lifecycle.request_exit(1, is_explicit_cancel=True))
+        footer.pack_end(btn_cancel, False, False, 0)
+
+        if self.copy.primary_label is not None:
+            btn_ok = Gtk.Button(label=self.copy.primary_label)
+            btn_ok.get_style_context().add_class("yk-btn-danger" if self.copy.is_danger else "yk-btn-primary")
+            if self.mode == PromptMode.CONFIRM:
+                btn_ok.connect("clicked", lambda *_: self.lifecycle.request_exit(0, is_explicit_cancel=False))
+            else:
+                btn_ok.connect("clicked", self._submit_pin)
+            footer.pack_end(btn_ok, False, False, 0)
+
+        card.pack_start(footer, False, False, 0)
+        return card
+
+    def _on_key_press(self, _win: Any, event: Any) -> bool:
+        Gdk = self.Gdk
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        if event.keyval == Gdk.KEY_Escape or (ctrl and event.keyval in (Gdk.KEY_c, Gdk.KEY_C)):
+            self.lifecycle.request_exit(1, is_explicit_cancel=True)
+            return True
+        # H5: Swallow keyboard context-menu accelerators so GtkMenu cannot release X11 seat grab
+        if event.keyval == Gdk.KEY_Menu or (shift and event.keyval == Gdk.KEY_F10):
+            return True
+        if self.mode.is_touch_wait:
+            return True
+        if self.mode == PromptMode.CONFIRM:
+            if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                self.lifecycle.request_exit(0, is_explicit_cancel=False)
+            return True
+        return False
+
+    def _make_shield_window(self, mon: Any, is_primary: bool) -> Any:
+        Gtk = self.Gtk
+        if self.layer_shell is not None:
+            ls = self.layer_shell
+            win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+            win.set_decorated(False)
+            win.set_app_paintable(True)
+            win.get_style_context().add_class("yk-shield")
+            ls.init_for_window(win)
+            ls.set_monitor(win, mon)
+            ls.set_layer(win, ls.Layer.OVERLAY)
+            ls.set_exclusive_zone(win, -1)
+            for edge in (ls.Edge.TOP, ls.Edge.BOTTOM, ls.Edge.LEFT, ls.Edge.RIGHT):
+                ls.set_anchor(win, edge, True)
+            ls.set_keyboard_mode(
+                win,
+                ls.KeyboardMode.EXCLUSIVE if is_primary else ls.KeyboardMode.NONE,
+            )
+        else:
+            geom = mon.get_geometry()
+            win = Gtk.Window(type=Gtk.WindowType.POPUP)
+            win.set_decorated(False)
+            win.move(geom.x, geom.y)
+            win.resize(geom.width, geom.height)
+            win.get_style_context().add_class("yk-shield")
+
+        if is_primary:
+            center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            center.set_halign(Gtk.Align.CENTER)
+            center.set_valign(Gtk.Align.CENTER)
+            center.pack_start(self._build_card(), False, False, 0)
+            win.add(center)
+
+        win.connect("key-press-event", self._on_key_press)
+        return win
+
+    def _all_monitors(self) -> list[Any]:
+        count = self.display.get_n_monitors()
+        return [self.display.get_monitor(i) for i in range(count) if self.display.get_monitor(i) is not None]
+
+    def _select_primary_monitor(self, monitors: list[Any]) -> Optional[Any]:
+        if not monitors:
+            return None
+        if self.primary_mon in monitors:
+            return self.primary_mon
+        primary = self.display.get_primary_monitor()
+        if primary in monitors:
+            return primary
+        return monitors[0]
+
+    def _reconcile_monitors(self, *_args: Any) -> None:
+        monitors = self._all_monitors()
+        new_primary = self._select_primary_monitor(monitors)
+        if new_primary is None:
+            return
+
+        if self.primary_win is not None:
+            if self.layer_shell is not None:
+                # M3: Wayland wlr-layer-shell requires unmap/remap when switching wl_output
+                if new_primary != self.primary_mon:
+                    self.primary_mon = new_primary
+                    self.primary_win.hide()
+                    self.layer_shell.set_monitor(self.primary_win, new_primary)
+                    self.primary_win.show_all()
+            else:
+                # M3: On X11, always re-apply geometry in case xrandr resized/shifted same monitor
+                self.primary_mon = new_primary
+                geom = new_primary.get_geometry()
+                self.primary_win.move(geom.x, geom.y)
+                self.primary_win.resize(geom.width, geom.height)
+
+        for w in self.secondary_shields:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self.secondary_shields.clear()
+
+        for mon in monitors:
+            if mon == self.primary_mon:
+                continue
+            shield = self._make_shield_window(mon, is_primary=False)
+            shield.show_all()
+            self.secondary_shields.append(shield)
+
+    def _enable_entry_after_grab(self) -> None:
+        self.grab_acquired = True
+        if self.entry is not None:
+            self.entry.set_placeholder_text(self.copy.placeholder or "")
+            self.entry.set_sensitive(True)
+            self.entry.set_editable(True)
+            self.entry.grab_focus()
+
+    def _attempt_x11_grab(self) -> bool:
+        if self.grab_acquired:
+            return False
+        self.grab_attempts += 1
+        gdk_win = self.primary_win.get_window()
+        seat = self.display.get_default_seat()
+        if gdk_win is not None and seat is not None:
+            status = seat.grab(gdk_win, self.Gdk.SeatCapabilities.ALL, True, None, None, None)
+            if status == self.Gdk.GrabStatus.SUCCESS:
+                self._enable_entry_after_grab()
+                return False
+        if self.grab_attempts >= 25:
+            _log_err("X11 seat grab failed after 25 attempts; failing closed")
+            self.lifecycle.request_exit(1, is_explicit_cancel=True)
+            return False
+        return True
+
+    def _on_x11_mapped(self, *_args: Any) -> bool:
+        if not self.grab_armed:
+            self.grab_armed = True
+            if self._attempt_x11_grab():
+                self.GLib.timeout_add(15, self._attempt_x11_grab)
+        return False
+
+    def run(self) -> int:
+        monitors = self._all_monitors()
+        primary_mon = self._select_primary_monitor(monitors)
+        if primary_mon is None:
+            _log_err("no active monitors detected; failing closed")
+            return 1
+
+        self._install_css()
+        self.lifecycle.on_shutdown = self._shutdown
+        self.lifecycle.ui_active = True
+
+        self.primary_mon = primary_mon
+        self.primary_win = self._make_shield_window(primary_mon, is_primary=True)
+
+        if self.layer_shell is not None:
+            self.primary_win.show_all()
+            self._reconcile_monitors()
+            if self.entry is not None:
+                self.entry.grab_focus()
+        else:
+            self.primary_win.connect("map-event", self._on_x11_mapped)
+            self.primary_win.show_all()
+            gdk_w = self.primary_win.get_window()
+            if gdk_w is not None:
+                gdk_w.show_now()
+                self._on_x11_mapped()
+            self._reconcile_monitors()
+
+        self.display.connect("monitor-added", self._reconcile_monitors)
+        self.display.connect("monitor-removed", self._reconcile_monitors)
+        screen = self.Gdk.Screen.get_default()
+        if screen is not None:
+            screen.connect("size-changed", self._reconcile_monitors)
+            screen.connect("monitors-changed", self._reconcile_monitors)
+        start_sk_helper_watch_poll(self.mode, self.latched, self.lifecycle, self.GLib)
+
+        self.Gtk.main()
+        return 1
+
+
+def run_gtk_backend(
+    mode: PromptMode,
+    parsed: ParsedPrompt,
+    copy: PromptCopy,
+    theme: ResolvedTheme,
+    lifecycle: LifecycleController,
+    latched: Optional[SkHelperTarget],
+    trusted_caller: bool,
+    cli_mode: bool,
+) -> int:
+    import gi  # type: ignore
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk  # type: ignore
+
+    layer_shell: Any = None
+    try:
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell  # type: ignore
+
+        if GtkLayerShell.is_supported():
+            layer_shell = GtkLayerShell
+    except Exception:
+        layer_shell = None
+
+    display = Gdk.Display.get_default()
+    if display is None:
+        _log_err("no GTK display available; failing closed")
+        return 1
+
+    is_x11 = "X11" in type(display).__name__
+
+    # Fail closed on Wayland if neither Gcr.SystemPrompt nor GtkLayerShell can secure a modal lock
+    if layer_shell is None and not is_x11:
+        _log_err("Wayland modal lock unavailable (neither Gcr.SystemPrompt nor GtkLayerShell supported); failing closed")
+        return 1
+
+    return GtkModalController(
+        mode=mode,
+        parsed=parsed,
+        copy=copy,
+        theme=theme,
+        lifecycle=lifecycle,
+        latched=latched,
+        trusted_caller=trusted_caller,
+        cli_mode=cli_mode,
+        gtk_mod=Gtk,
+        gdk_mod=Gdk,
+        glib_mod=GLib,
+        layer_shell=layer_shell,
+        display=display,
+        is_x11=is_x11,
+    ).run()
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib Security & Parity Self-Test (outputs strictly to stderr)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> int:
+    # 1. C1: Fail-closed SIGTERM policy & isolated mode verification
+    assert getattr(sys.flags, "isolated", 0) == 1, "C1 violation: helper is not running in Python -I isolated mode"
+    assert sigterm_exit_code(PromptMode.TOUCH) == 0
+    assert sigterm_exit_code(PromptMode.WATCH) == 0
+    assert sigterm_exit_code(PromptMode.CONFIRM) == 1
+    assert sigterm_exit_code(PromptMode.PIN) == 1
+
+    # 2. M2/M3: Pure launch parser & CLI gating invariants
+    assert parse_launch_decision(["prog", "--self-test"], {}, 100).action == "run_modal"
+    assert parse_launch_decision(
+        ["prog", "--self-test"], {"YUBIKEY_ASKPASS_CLI": "1", "SSH_ASKPASS_PROMPT": "none"}, 100
+    ).action == "run_modal"
+    assert parse_launch_decision(
+        ["prog", "--timeout", "foo", "Enter PIN"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    assert parse_launch_decision(
+        ["prog", "--timeout", "10"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    clamped_hi = parse_launch_decision(
+        ["prog", "--timeout", "999", "Enter PIN for authenticator:"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    )
+    assert clamped_hi.config is not None and clamped_hi.config.timeout_sec == 120
+    watch_blocked = parse_launch_decision(
+        ["prog", "--watch-sk-helper", "42"], {"SSH_ASKPASS_PROMPT": "confirm"}, 100
+    )
+    assert watch_blocked.config is not None and watch_blocked.config.mode == PromptMode.CONFIRM
+    empty_touch = parse_launch_decision(["prog"], {"SSH_ASKPASS_PROMPT": "none"}, 100)
+    assert empty_touch.config is not None and empty_touch.config.is_synthesized_fallback
+    empty_pin = parse_launch_decision(["prog"], {}, 100)
+    assert empty_pin.config is not None and empty_pin.config.prompt_text == "Enter passphrase or PIN:"
+
+    # 3. H2/M1: Real OpenSSH 10.6p2 templates, confirm_key comment/FP spoofing, Bidi/control stripping & clamping
+    p_touch_cert = ParsedPrompt.parse(
+        "Confirm user presence for key ECDSA-SK-CERT SHA256:DzP8vl1HKuFfr3VBk373vgrxWEq91fq7vtXJEA0POD5\nfor github.com",
+        trusted_caller=True,
+    )
+    assert p_touch_cert.is_trusted_local_prompt and p_touch_cert.is_hardware_fido_key and not p_touch_cert.is_untrusted_prompt
+    assert p_touch_cert.key_type == "ECDSA-SK-CERT" and p_touch_cert.context_line == "for github.com"
+
+    assert ParsedPrompt.parse(
+        "Confirm user presence for key ED25519-SK SHA256:AAAA trailing-spoof", trusted_caller=True
+    ).is_untrusted_prompt
+    assert ParsedPrompt.parse(
+        "\nConfirm user presence for key ED25519-SK SHA256:AAAA", trusted_caller=True
+    ).is_untrusted_prompt
+
+    dirty = sanitize_prompt_text("Enter passphrase for \u202eevil\x1b[31mhost: ")
+    assert "\u202e" not in dirty and "\x1b" not in dirty
+    assert len(sanitize_prompt_text("A" * 20_000).encode("utf-8")) <= MAX_PROMPT_BYTES
+
+    p_standalone_sk = ParsedPrompt.parse("Enter PIN for ED25519-SK key: ", trusted_caller=True)
+    assert p_standalone_sk.is_hardware_fido_key and p_standalone_sk.is_pin_prompt and p_standalone_sk.fingerprint is None
+
+    for local_str in (
+        "Bad passphrase, try again for /home/u/.ssh/id_ed25519: ",
+        "Enter PIN for CA key: ",
+        "Enter PIN for 'YubiKey PIV': ",
+        "Enter passphrase: ",
+    ):
+        lp = ParsedPrompt.parse(local_str, trusted_caller=True)
+        assert lp.is_trusted_local_prompt and not lp.is_untrusted_prompt, f"Failed local template: {local_str}"
+
+    p_auth = ParsedPrompt.parse("Enter PIN for authenticator: ", trusted_caller=True)
+    assert p_auth.is_hardware_fido_key and p_auth.is_authenticator_pin
+    assert PromptCopy.from_parsed(PromptMode.PIN, p_auth).subtitle == "Enter your FIDO2 authenticator PIN"
+
+    p_spoof_confirm = ParsedPrompt.parse(
+        "Allow use of key fake-ED25519-SK SHA256:FAKEFP?\nKey fingerprint SHA256:REALFP.",
+        trusted_caller=True,
+    )
+    assert p_spoof_confirm.is_trusted_local_prompt and not p_spoof_confirm.is_hardware_fido_key
+    assert p_spoof_confirm.key_type is None and p_spoof_confirm.key_comment == "fake-ED25519-SK SHA256:FAKEFP"
+    assert p_spoof_confirm.fingerprint == "SHA256:REALFP"
+
+    p_univ = ParsedPrompt.parse(
+        "Allow use of key universal-deploy-key?\nKey fingerprint SHA256:REALFP2.\nvia bastion",
+        trusted_caller=True,
+    )
+    assert p_univ.key_type is None and p_univ.key_comment == "universal-deploy-key"
+    assert p_univ.context_line == "via bastion"
+    univ_copy = PromptCopy.from_parsed(PromptMode.CONFIRM, p_univ)
+    assert univ_copy.badge_primary == "universal-deploy-key" and univ_copy.badge_suffix == "•  OpenSSH Agent Confirm"
+
+    p_empty_c = ParsedPrompt.parse("Allow use of key ?\nKey fingerprint SHA256:EMPTY.", trusted_caller=True)
+    assert p_empty_c.is_trusted_local_prompt and p_empty_c.key_comment == "(no comment)"
+
+    assert ParsedPrompt.parse(
+        empty_touch.config.prompt_text, trusted_caller=False, is_synthesized_fallback=True
+    ).is_untrusted_prompt
+
+    p_phish = ParsedPrompt.parse(
+        "(user@evil.host) Enter PIN and confirm user presence for ED25519-SK key SHA256:abc123+/=: ",
+        trusted_caller=True,
+    )
+    assert not p_phish.is_trusted_local_prompt and p_phish.is_untrusted_prompt
+
+    # 4. H5/H6/L1: Theme validation, conditional themes, CSS font sanitization, O_NOFOLLOW/FIFO/oversized/NUL reader
+    assert not is_valid_theme_name("../../etc/passwd")
+    assert not is_valid_theme_name("/dev/zero")
+    assert not is_valid_theme_name(".hidden")
+    assert is_valid_theme_name("Catppuccin Mocha")
+    assert _resolve_conditional_theme("light:DayTheme,dark:NightTheme", prefer_dark=True) == "NightTheme"
+    assert _resolve_conditional_theme("light:DayTheme,dark:NightTheme", prefer_dark=False) == "DayTheme"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        themes = root / "themes"
+        themes.mkdir()
+        (themes / "Test Theme").write_text(
+            "background = #112233\nforeground = #ddeeff\npalette = 4=#4488cc\n",
+            encoding="utf-8",
+        )
+        cfg = root / "config"
+        cfg.write_text('theme = Test Theme\nfont-family = JetBrainsMono v2.3\n', encoding="utf-8")
+        resolved = resolve_ghostty_theme(
+            config_override=cfg, extra_theme_dirs=[themes], cli_mode=True, prefer_dark=True
+        )
+        assert resolved.background == "#112233" and resolved.accent == "#4488cc"
+        assert resolved.danger == "#cc3333"
+        assert resolved.font_family == "JetBrainsMono v2.3"
+        css = build_gtk_css(resolved)
+        assert "#112233" in css and "JetBrainsMono v2.3" in css and "#cc3333" in css
+
+        bin_file = root / "nul.cfg"
+        bin_file.write_bytes(b"a\x00b")
+        assert _read_small_regular_file(bin_file) is None
+
+        sym = root / "sym.cfg"
+        os.symlink(cfg, sym)
+        assert _read_small_regular_file(sym) is None
+        fifo = root / "fifo.cfg"
+        os.mkfifo(fifo, 0o600)
+        assert _read_small_regular_file(fifo) is None
+        big = root / "big.cfg"
+        big.write_bytes(b"A" * (MAX_CONFIG_BYTES + 16))
+        assert _read_small_regular_file(big) is None
+
+        bad_cfg = root / "bad_config"
+        bad_cfg.write_text(
+            'theme = Test Theme\nfont-family = Evil"; } .yk-fp { opacity: 0; } /*\n',
+            encoding="utf-8",
+        )
+        bad_resolved = resolve_ghostty_theme(
+            config_override=bad_cfg, extra_theme_dirs=[themes], cli_mode=True, prefer_dark=True
+        )
+        assert bad_resolved.font_family is None
+        bad_css = build_gtk_css(bad_resolved)
+        assert "Evil" not in bad_css and "opacity: 0" not in bad_css
+
+        fallback_css = build_gtk_css(
+            ResolvedTheme(None, None, None, None, None, None, None, None, None, None, "System")
+        )
+        assert "#" not in fallback_css, "Fallback CSS must not hardcode hex colors"
+        assert ".yk-card-danger" in fallback_css and "@error_color" in fallback_css
+
+    # 5. Watch pipe reader & broken-pipe PIN emission checks
+    pr_fd, pw_fd = os.pipe()
+    os.write(pw_fd, b"Confirm user presence for key ED25519-SK SHA256:pipetest")
+    os.close(pw_fd)
+    assert read_watch_prompt_pipe(pr_fd) == "Confirm user presence for key ED25519-SK SHA256:pipetest"
+
+    r_fd, w_fd = os.pipe()
+    os.close(r_fd)
+    try:
+        assert emit_pin_and_close_stdout("123456", p_auth, 0, out_fd=w_fd, close_out_fd=False) is False
+    finally:
+        os.close(w_fd)
+
+    # Write status strictly to stderr (never stdout password pipe)
+    sys.stderr.write("linux/yubikey-ssh-askpass self-test passed (isolated=-I, anti-phish=ok, css-safe=ok, sigterm=fail-closed)\n")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Entry Point
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    orig_ppid = os.getppid()
+    decision = parse_launch_decision(argv, dict(os.environ), orig_ppid)
+
+    if decision.action == "self_test":
+        return run_self_test()
+    if decision.action == "invalid_args":
+        _log_err(decision.error_message)
+        return decision.exit_code
+    if decision.action == "early_exit" or decision.config is None:
+        return decision.exit_code
+
+    cfg = decision.config
+
+    # H1: Authenticate --watch-sk-helper agentPID BEFORE polling ssh-sk-helper or launching GUI
+    effective_prompt = cfg.prompt_text
+    effective_fallback = cfg.is_synthesized_fallback
+    if cfg.mode == PromptMode.WATCH:
+        assert cfg.agent_pid_arg is not None
+        if not is_trusted_openssh_caller(cfg.agent_pid_arg, cli_mode=False):
+            if cfg.watch_prompt_fd is not None:
+                try:
+                    os.close(cfg.watch_prompt_fd)
+                except OSError:
+                    pass
+            return 0
+        trusted_caller = True
+        pipe_prompt = read_watch_prompt_pipe(cfg.watch_prompt_fd) if cfg.watch_prompt_fd is not None else None
+        if pipe_prompt and pipe_prompt.strip():
+            effective_prompt = pipe_prompt
+            effective_fallback = False
+        else:
+            effective_prompt = "Confirm user presence for key ED25519-SK"
+            effective_fallback = True
+    else:
+        trusted_caller = is_trusted_openssh_caller(orig_ppid, cli_mode=cfg.cli_mode)
+
+    latched: Optional[SkHelperTarget] = None
+    lifecycle = LifecycleController(mode=cfg.mode, orig_ppid=orig_ppid, latched=None)
+    lifecycle.arm_signals_and_watchdogs(
+        watched_ppid=cfg.watched_ppid,
+        check_direct_ppid=cfg.check_direct_ppid,
+        timeout_sec=cfg.timeout_sec,
+    )
+
+    # Pre-GUI debounce (absorbs -O verify-required 15ms pre-flight invisibly)
+    if cfg.mode == PromptMode.TOUCH:
+        time.sleep(0.06)
+    elif cfg.mode == PromptMode.WATCH:
+        assert cfg.agent_pid_arg is not None
+        found: Optional[SkHelperTarget] = None
+        for _ in range(100):
+            found = find_live_sk_helper(cfg.agent_pid_arg)
+            if found is not None:
+                break
+            time.sleep(0.005)
+        if found is None:
+            return 0
+        time.sleep(0.07)
+        if not is_same_live_sk_helper(found):
+            return 0
+        latched = found
+        lifecycle.latched = latched
+
+    import_systemd_display_env()
+    attach_sleep_lock_monitors(lifecycle)
+    parsed = ParsedPrompt.parse(
+        effective_prompt,
+        trusted_caller=trusted_caller,
+        is_synthesized_fallback=effective_fallback,
+    )
+    copy = PromptCopy.from_parsed(cfg.mode, parsed)
+
+    if has_gnome_system_prompter():
+        code = run_gcr_backend(cfg.mode, parsed, copy, lifecycle, latched, trusted_caller, cfg.cli_mode)
+        if code is not None:
+            return code
+
+    theme = resolve_ghostty_theme(cli_mode=cfg.cli_mode)
+    return run_gtk_backend(cfg.mode, parsed, copy, theme, lifecycle, latched, trusted_caller, cfg.cli_mode)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

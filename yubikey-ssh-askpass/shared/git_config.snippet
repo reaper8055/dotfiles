@@ -1,0 +1,15 @@
+# 1. ~/.config/git/config (so GUI IDEs without .zshenv still load git_config_global -> signing)
+[include]
+    path = ~/.config/github/git_config_global
+
+# 2. ~/.config/github/git_config_signing (add include at bottom; silently ignored on Linux)
+[user]
+    signingkey = ~/.ssh/id_ed25519_sk_git.pub
+[gpg]
+    format = ssh
+[gpg "ssh"]
+    allowedSignersFile = ~/.ssh/allowed_signers
+[commit]
+    gpgsign = true
+[include]
+    path = ~/.config/github/git_config_signing_darwin

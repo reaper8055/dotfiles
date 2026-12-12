@@ -1,0 +1,6 @@
+# Included from ~/.ssh/config on personal macOS machines.
+# Ensures GUI apps and Apple /usr/bin/ssh route to the Homebrew agent
+# and do not drop FIDO2 *-sk keys when IdentitiesOnly yes is set.
+Host *
+    IdentityAgent ~/.ssh/agent.sock
+    SecurityKeyProvider internal

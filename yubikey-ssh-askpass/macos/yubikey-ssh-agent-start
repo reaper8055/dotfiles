@@ -1,0 +1,67 @@
+#!/bin/sh
+# Launched by launchd (com.user.homebrew-ssh-agent) inside the Aqua GUI session.
+# - Strict umask 077 and hardened system PATH
+# - Hardcoded $HOME paths (no untrusted env binary overrides)
+# - Publishes ONLY SSH_AUTH_SOCK to launchd GUI domain (NEVER global SSH_ASKPASS_REQUIRE=force,
+#   preventing remote SSH keyboard-interactive / Git HTTPS PIN phishing)
+# - Auto-loads unencrypted FIDO2 key-handle stub with zero PIN and zero touch
+set -eu
+umask 077
+
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+
+if [ -x /opt/homebrew/bin/ssh-agent ]; then
+    OPENSSH_BIN="/opt/homebrew/bin"
+elif [ -x /usr/local/bin/ssh-agent ]; then
+    OPENSSH_BIN="/usr/local/bin"
+else
+    printf 'yubikey-ssh-agent-start: Homebrew ssh-agent not found in /opt/homebrew/bin or /usr/local/bin\n' >&2
+    exit 1
+fi
+
+SOCKET="$HOME/.ssh/agent.sock"
+ASKPASS_BIN="$HOME/.local/libexec/YubiKeyAskpass.app/Contents/MacOS/yubikey-ssh-askpass"
+SK_STUB="$HOME/.ssh/id_ed25519_sk_git"
+
+# Scope SSH_ASKPASS strictly to ssh-agent's own process tree
+export SSH_ASKPASS="$ASKPASS_BIN"
+export SSH_ASKPASS_REQUIRE="force"
+unset SSH_ASKPASS_PROMPT
+
+if [ -L "$HOME/.ssh" ]; then
+    printf 'yubikey-ssh-agent-start: refusing to use symlinked %s\n' "$HOME/.ssh" >&2
+    exit 1
+fi
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+
+# Publish SSH_AUTH_SOCK to Aqua GUI apps and explicitly clear any legacy global SSH_ASKPASS* vars
+launchctl setenv SSH_AUTH_SOCK "$SOCKET" >/dev/null 2>&1 || true
+launchctl unsetenv SSH_ASKPASS SSH_ASKPASS_REQUIRE >/dev/null 2>&1 || true
+
+# Remove any stale socket, symlink, FIFO, or regular file so ssh-agent never crash-loops under KeepAlive
+if [ -e "$SOCKET" ] || [ -L "$SOCKET" ]; then
+    if [ ! -d "$SOCKET" ] || [ -L "$SOCKET" ]; then
+        rm -f "$SOCKET"
+    fi
+fi
+
+# Non-blocking background autoload of unencrypted FIDO2 key-handle stub once socket is ready
+if [ -f "$SK_STUB" ]; then
+    AGENT_PID="$$"
+    (
+        i=0
+        while [ "$i" -lt 40 ]; do
+            kill -0 "$AGENT_PID" 2>/dev/null || exit 0
+            if [ -S "$SOCKET" ]; then
+                SSH_AUTH_SOCK="$SOCKET" SSH_ASKPASS_REQUIRE=never \
+                    "$OPENSSH_BIN/ssh-add" -q "$SK_STUB" </dev/null >/dev/null 2>&1 || true
+                exit 0
+            fi
+            sleep 0.05
+            i=$((i + 1))
+        done
+    ) &
+fi
+
+exec "$OPENSSH_BIN/ssh-agent" -D -a "$SOCKET"

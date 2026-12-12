@@ -1,0 +1,51 @@
+#!/bin/sh
+# Atomically updates ~/.ssh/tmux-agent.sock on Linux tmux attach / session creation:
+# - Remote SSH attach with live, canonicalized, UID-owned forwarded agent -> ~/.ssh/forwarded-agent.sock
+# - Local desktop attach (or stale/disconnected forwarded socket) -> %t/ssh-agent.sock
+# Optional $1: tmux session target (e.g. #{session_id}) to avoid multi-session ambiguity.
+set -eu
+umask 077
+
+_canon_path() {
+    readlink -f -- "$1" 2>/dev/null || python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || true
+}
+
+LOCAL_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.sock"
+FWD_SOCK="$HOME/.ssh/forwarded-agent.sock"
+TMUX_SOCK="$HOME/.ssh/tmux-agent.sock"
+TMP_LINK="$HOME/.ssh/.tmux-agent.sock.$$"
+SESSION_TARGET="${1:-}"
+
+case "$SESSION_TARGET" in
+    -*) SESSION_TARGET="" ;;
+esac
+
+trap 'rm -rf "$TMP_LINK"' EXIT
+
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+
+_has_remote=0
+if command -v tmux >/dev/null 2>&1; then
+    if [ -n "$SESSION_TARGET" ]; then
+        tmux show-environment -t "$SESSION_TARGET" SSH_CONNECTION 2>/dev/null | grep -q '^SSH_CONNECTION=' && _has_remote=1 || true
+    else
+        tmux show-environment SSH_CONNECTION 2>/dev/null | grep -q '^SSH_CONNECTION=' && _has_remote=1 || true
+    fi
+fi
+
+rm -rf "$TMP_LINK"
+if [ -d "$TMUX_SOCK" ] && [ ! -L "$TMUX_SOCK" ]; then
+    rm -rf "$TMUX_SOCK"
+fi
+
+_canon_fwd=""
+if [ "$_has_remote" -eq 1 ] && [ -e "$FWD_SOCK" ]; then
+    _canon_fwd="$(_canon_path "$FWD_SOCK")"
+fi
+
+if [ "$_has_remote" -eq 1 ] && [ -n "$_canon_fwd" ] && [ -S "$_canon_fwd" ] && [ -O "$_canon_fwd" ] && [ -O "$(dirname "$_canon_fwd")" ]; then
+    ln -snf "$FWD_SOCK" "$TMP_LINK" && mv -f "$TMP_LINK" "$TMUX_SOCK"
+else
+    ln -snf "$LOCAL_SOCK" "$TMP_LINK" && mv -f "$TMP_LINK" "$TMUX_SOCK"
+fi

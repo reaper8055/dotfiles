@@ -1,0 +1,21 @@
+#!/bin/sh
+# Login-race-proof Git SSH commit/tag signing wrapper for macOS GUI IDEs & subshells.
+# Referenced via [gpg "ssh"] program = ~/.local/libexec/yubikey-git-ssh-sign
+# Hardcodes SSH_ASKPASS (never honors untrusted repo/.envrc overrides).
+set -eu
+umask 077
+
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+export SSH_ASKPASS="$HOME/.local/libexec/YubiKeyAskpass.app/Contents/MacOS/yubikey-ssh-askpass"
+export SSH_ASKPASS_REQUIRE="force"
+unset SSH_ASKPASS_PROMPT
+
+if [ -x /opt/homebrew/bin/ssh-keygen ]; then
+    exec /opt/homebrew/bin/ssh-keygen "$@"
+elif [ -x /usr/local/bin/ssh-keygen ]; then
+    exec /usr/local/bin/ssh-keygen "$@"
+else
+    printf 'yubikey-git-ssh-sign: Homebrew ssh-keygen not found; falling back to /usr/bin/ssh-keygen (FIDO2 -sk keys may require Homebrew OpenSSH)\n' >&2
+    exec /usr/bin/ssh-keygen "$@"
+fi

@@ -1,0 +1,18 @@
+# Reference snippet for ~/.ssh/config (when promoted into packages/ssh/.ssh/config)
+
+Host ubuntu-ws
+    Hostname ubuntu-ws.spacectl.arpa
+    User grim_reaper
+    ForwardAgent yes
+
+Host github.com
+    HostName github.com
+    User git
+    AddKeysToAgent yes
+    IdentityFile ~/.ssh/id_ed25519_sk_git
+    IdentitiesOnly yes
+
+# Keep Host * + Include at the bottom so per-host directives above take precedence
+# (OpenSSH is first-match-wins; missing files on Linux are silently ignored).
+Host *
+    Include ~/.ssh/config_darwin

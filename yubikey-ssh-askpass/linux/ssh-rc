@@ -1,0 +1,77 @@
+#!/bin/sh
+# Runs on incoming SSH sessions (sshd PermitUserRC default: yes).
+# NOTE: set -e is intentionally omitted so a transient symlink error never blocks
+# xauth setup or aborts incoming SSH logins.
+# 1. Atomically updates ~/.ssh/forwarded-agent.sock ONLY for absolute, canonicalized,
+#    UID-owned sockets whose canonical parent directory is also UID-owned (prevents
+#    symlinked-dirname TOCTOU & relative-path hijacking).
+# 2. Preserves sshd(8) X11 forwarding xauth cookie setup with strict input validation (zero stdout).
+
+_canon_path() {
+    readlink -f -- "$1" 2>/dev/null || python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || true
+}
+
+_local_sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ssh-agent.sock"
+_dst="$HOME/.ssh/forwarded-agent.sock"
+case "${SSH_AUTH_SOCK:-}" in
+    /*)
+        _canon_sock="$(_canon_path "$SSH_AUTH_SOCK")"
+        if [ -n "$_canon_sock" ] && [ -S "$_canon_sock" ] && [ -O "$_canon_sock" ] && \
+           [ -O "$(dirname "$_canon_sock")" ] && \
+           [ "$_canon_sock" != "$_dst" ] && \
+           [ "$_canon_sock" != "$HOME/.ssh/tmux-agent.sock" ] && \
+           [ "$_canon_sock" != "$_local_sock" ]; then
+            _tmp="$HOME/.ssh/.forwarded-agent.sock.$$"
+            rm -rf "$_tmp"
+            if [ -d "$_dst" ] && [ ! -L "$_dst" ]; then
+                rm -rf "$_dst"
+            fi
+            if ln -snf "$_canon_sock" "$_tmp"; then
+                mv -f "$_tmp" "$_dst" || rm -rf "$_tmp"
+            fi
+        fi
+        ;;
+esac
+
+_xauth_bin=""
+for _cand in /usr/bin/xauth /run/current-system/sw/bin/xauth; do
+    if [ -x "$_cand" ]; then
+        _xauth_bin="$_cand"
+        break
+    fi
+done
+
+if [ -n "$_xauth_bin" ] && [ -n "${DISPLAY:-}" ]; then
+    proto=""
+    cookie=""
+    _extra=""
+    if read -r proto cookie _extra || [ -n "$proto" ]; then
+        _valid=1
+        if [ -n "$_extra" ]; then
+            _valid=0
+        fi
+        case "$DISPLAY" in
+            -*|""|*[!A-Za-z0-9:._-]*|*:|*:[!0-9]*) _valid=0 ;;
+        esac
+        if [ "$proto" != "MIT-MAGIC-COOKIE-1" ]; then
+            _valid=0
+        fi
+        case "$cookie" in
+            ""|*[!0-9a-fA-F]*) _valid=0 ;;
+        esac
+        _clen="${#cookie}"
+        if [ "$_clen" -eq 0 ] || [ "$_clen" -gt 128 ] || [ $(( _clen % 2 )) -ne 0 ]; then
+            _valid=0
+        fi
+        if [ "$_valid" -eq 1 ]; then
+            case "$DISPLAY" in
+                localhost:*)
+                    printf 'add unix:%s %s %s\n' "${DISPLAY#localhost:}" "$proto" "$cookie"
+                    ;;
+                *)
+                    printf 'add %s %s %s\n' "$DISPLAY" "$proto" "$cookie"
+                    ;;
+            esac | "$_xauth_bin" -q -
+        fi
+    fi
+fi
