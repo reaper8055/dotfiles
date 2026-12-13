@@ -10,7 +10,40 @@ func sanitizePromptText(
     _ raw: String,
     maxUTF8Bytes: Int = AskpassConstants.maxPromptBytes
 ) -> String {
-    let bounded = String(decoding: raw.utf8.prefix(maxUTF8Bytes), as: UTF8.self)
+    let bounded: String
+    if maxUTF8Bytes <= 0 {
+        bounded = ""
+    } else if raw.utf8.count <= maxUTF8Bytes {
+        bounded = raw
+    } else {
+        var bytes = Array(raw.utf8.prefix(maxUTF8Bytes))
+        var contCount = 0
+        while contCount < bytes.count && (bytes[bytes.count - 1 - contCount] & 0xC0) == 0x80 {
+            contCount += 1
+        }
+        if contCount == bytes.count {
+            bytes.removeAll()
+        } else {
+            let leadIdx = bytes.count - 1 - contCount
+            let lead = bytes[leadIdx]
+            let expectedLen: Int
+            if lead < 0x80 {
+                expectedLen = 1
+            } else if (lead & 0xE0) == 0xC0 {
+                expectedLen = 2
+            } else if (lead & 0xF0) == 0xE0 {
+                expectedLen = 3
+            } else if (lead & 0xF8) == 0xF0 {
+                expectedLen = 4
+            } else {
+                expectedLen = Int.max
+            }
+            if contCount + 1 < expectedLen {
+                bytes.removeSubrange(leadIdx..<bytes.count)
+            }
+        }
+        bounded = String(decoding: bytes, as: UTF8.self)
+    }
     var scalars = String.UnicodeScalarView()
     scalars.reserveCapacity(bounded.unicodeScalars.count)
 
@@ -203,128 +236,7 @@ struct ParsedPrompt: Sendable, Equatable {
     }
 }
 
-// MARK: - Safe POSIX File Reader & Pure Ghostty Config Parser
-
-func isValidThemeName(_ name: String) -> Bool {
-    guard !name.isEmpty, name.count <= 128 else { return false }
-    if name.hasPrefix(".") { return false }
-    if name.contains("/") || name.contains("\\") || name.contains("..") || name.contains("\0") {
-        return false
-    }
-    return true
-}
-
-/// Non-blocking, symlink-safe, size-bounded regular-file reader (prevents FIFO hang, binary NUL, & OOM DoS).
-func readSmallRegularFile(
-    at path: String,
-    maxBytes: Int = AskpassConstants.maxConfigBytes
-) -> String? {
-    let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
-    guard fd >= 0 else { return nil }
-    defer { _ = Darwin.close(fd) }
-
-    var st = stat()
-    guard Darwin.fstat(fd, &st) == 0 else { return nil }
-    guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-    let uid = getuid()
-    guard st.st_uid == uid || st.st_uid == 0 else { return nil }
-    guard st.st_size >= 0 && Int(st.st_size) <= maxBytes else { return nil }
-
-    let cap = max(Int(st.st_size), 1)
-    var data = Data()
-    data.reserveCapacity(cap)
-    var chunk = [UInt8](repeating: 0, count: 4096)
-
-    while data.count <= maxBytes {
-        let n = chunk.withUnsafeMutableBytes { rawBuf in
-            Darwin.read(fd, rawBuf.baseAddress, rawBuf.count)
-        }
-        if n > 0 {
-            if data.count + n > maxBytes { return nil }
-            data.append(contentsOf: chunk[..<n])
-        } else if n == 0 {
-            break
-        } else if errno == EINTR {
-            continue
-        } else {
-            return nil
-        }
-    }
-    // Reject binary files containing NUL bytes while allowing non-ASCII text comments
-    if data.contains(0) { return nil }
-    return String(decoding: data, as: UTF8.self)
-}
-
-struct GhosttyConfigData: Equatable, Sendable {
-    var values: [String: String] = [:]
-    var palette: [Int: String] = [:]
-    var firstFontFamily: String?
-}
-
-enum GhosttyConfigParser {
-    static func parse(content: String) -> GhosttyConfigData {
-        var result = GhosttyConfigData()
-        for rawLine in content.split(whereSeparator: \.isNewline) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            guard let eqIdx = trimmed.firstIndex(of: "=") else { continue }
-            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespacesAndNewlines)
-            var val = trimmed[trimmed.index(after: eqIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
-            if val.count >= 2 && ((val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'"))) {
-                val = String(val.dropFirst().dropLast())
-            }
-            if key == "palette" {
-                if let pEq = val.firstIndex(of: "=") {
-                    let idxStr = val[..<pEq].trimmingCharacters(in: .whitespaces)
-                    let hexStr = val[val.index(after: pEq)...].trimmingCharacters(in: .whitespaces)
-                    if let idx = Int(idxStr) {
-                        result.palette[idx] = hexStr
-                    }
-                }
-            } else if key == "font-family" {
-                if result.firstFontFamily == nil && !val.isEmpty {
-                    result.firstFontFamily = val
-                }
-            } else if !key.isEmpty && !val.isEmpty {
-                result.values[key] = val
-            }
-        }
-        return result
-    }
-
-    static func parseFile(at path: String) -> GhosttyConfigData? {
-        guard let content = readSmallRegularFile(at: path) else { return nil }
-        return parse(content: content)
-    }
-
-    static func resolveConditionalTheme(_ raw: String, isDark: Bool) -> String {
-        guard raw.contains("dark:") || raw.contains("light:") else { return raw }
-        let wantedPrefix = isDark ? "dark:" : "light:"
-        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        for part in parts where part.hasPrefix(wantedPrefix) {
-            return String(part.dropFirst(wantedPrefix.count)).trimmingCharacters(in: .whitespaces)
-        }
-        if let first = parts.first {
-            if let colon = first.firstIndex(of: ":") {
-                return String(first[first.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            }
-            return first
-        }
-        return raw
-    }
-
-    static func deduplicatedPaths(_ paths: [String]) -> [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        out.reserveCapacity(paths.count)
-        for p in paths where seen.insert(p).inserted {
-            out.append(p)
-        }
-        return out
-    }
-}
-
-// MARK: - Dynamic Theme Style (Zero Hardcoded Palettes)
+// MARK: - Built-In Gruvbox Dark Theme (Zero Runtime Config I/O)
 
 struct ThemeStyle {
     let cardBackground: NSColor
@@ -339,147 +251,49 @@ struct ThemeStyle {
     let hardwareAccent: NSColor
     let danger: NSColor
     let isDark: Bool
-    let fontFamily: String?
+    let fontFamilies: [String]
     let sourceLabel: String
 
-    static func resolve(cliMode: Bool = false) -> ThemeStyle {
-        let env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        let xdgConfig = env["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? "\(home)/.config"
-        let systemDark = (UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
-
-        var rawCandidates: [String] = []
-        if cliMode, let overridePath = env["GHOSTTY_CONFIG_PATH"], !overridePath.isEmpty {
-            rawCandidates.append(overridePath)
-        }
-        rawCandidates.append(contentsOf: [
-            "\(xdgConfig)/ghostty/config",
-            "\(home)/.config/ghostty/config",
-            "\(home)/Library/Application Support/com.mitchellh.ghostty/config",
-        ])
-        let configCandidates = GhosttyConfigParser.deduplicatedPaths(rawCandidates)
-
-        var themeName: String?
-        var fontFamily: String?
-        var directValues: [String: String] = [:]
-        var directPalette: [Int: String] = [:]
-
-        for path in configCandidates {
-            if let parsed = GhosttyConfigParser.parseFile(at: path) {
-                themeName = parsed.values["theme"]
-                fontFamily = parsed.firstFontFamily
-                directValues = parsed.values
-                directPalette = parsed.palette
-                break
-            }
-        }
-
-        if let rawTheme = themeName {
-            themeName = GhosttyConfigParser.resolveConditionalTheme(rawTheme, isDark: systemDark)
-        }
-
-        var themeValues: [String: String] = [:]
-        var themePalette: [Int: String] = [:]
-        var resolvedThemeName: String?
-
-        if let name = themeName, isValidThemeName(name) {
-            let themeDirs = GhosttyConfigParser.deduplicatedPaths([
-                "\(xdgConfig)/ghostty/themes",
-                "\(home)/.config/ghostty/themes",
-                "\(home)/Library/Application Support/com.mitchellh.ghostty/themes",
-                "/Applications/Ghostty.app/Contents/Resources/ghostty/themes",
-                "\(home)/Applications/Ghostty.app/Contents/Resources/ghostty/themes",
-                "/opt/homebrew/share/ghostty/themes",
-            ])
-            for dir in themeDirs {
-                let candidate = "\(dir)/\(name)"
-                if let parsed = GhosttyConfigParser.parseFile(at: candidate) {
-                    themeValues = parsed.values
-                    themePalette = parsed.palette
-                    resolvedThemeName = name
-                    break
-                }
-            }
-        }
-
-        // Direct config overrides take precedence over theme file
-        for (k, v) in directValues { themeValues[k] = v }
-        for (k, v) in directPalette { themePalette[k] = v }
-
-        let bgHex = themeValues["background"]
-        let fgHex = themeValues["foreground"]
-
-        if let bg = bgHex.flatMap(colorFromHex), let fg = fgHex.flatMap(colorFromHex) {
-            let isDark = relativeLuminance(bg) < 0.5
-            let surface = blend(bg, toward: fg, fraction: isDark ? 0.08 : 0.06)
-            let border = themePalette[8].flatMap(colorFromHex) ?? blend(bg, toward: fg, fraction: 0.22)
-            let cursorColor = themeValues["cursor-color"].flatMap(colorFromHex)
-            let accent = themePalette[4].flatMap(colorFromHex) ?? cursorColor ?? NSColor.controlAccentColor
-            let hardwareAccent = themePalette[6].flatMap(colorFromHex)
-                ?? themePalette[2].flatMap(colorFromHex)
-                ?? accent
-            let danger = themePalette[1].flatMap(colorFromHex) ?? NSColor.systemRed
-            let accentLum = relativeLuminance(accent)
-            let accentText = accentLum > 0.45 ? blend(bg, toward: .black, fraction: 0.25) : NSColor.white
-            let previewBackdrop = isDark
-                ? blend(bg, toward: .black, fraction: 0.60)
-                : blend(bg, toward: .black, fraction: 0.35)
-            let backdrop = isDark
-                ? previewBackdrop.withAlphaComponent(0.50)
-                : NSColor.black.withAlphaComponent(0.42)
-
-            return ThemeStyle(
-                cardBackground: bg,
-                surfaceBackground: surface,
-                backdropColor: backdrop,
-                previewBackdropColor: previewBackdrop,
-                primaryText: fg,
-                secondaryText: fg.withAlphaComponent(0.72),
-                border: border,
-                accent: accent,
-                accentText: accentText,
-                hardwareAccent: hardwareAccent,
-                danger: danger,
-                isDark: isDark,
-                fontFamily: fontFamily,
-                sourceLabel: resolvedThemeName ?? "Ghostty"
-            )
-        }
-
-        // Pure native macOS semantic fallback (zero hardcoded colors)
-        return ThemeStyle(
-            cardBackground: .windowBackgroundColor,
-            surfaceBackground: .controlBackgroundColor,
-            backdropColor: NSColor.black.withAlphaComponent(0.48),
-            previewBackdropColor: .underPageBackgroundColor,
-            primaryText: .labelColor,
-            secondaryText: .secondaryLabelColor,
-            border: .separatorColor,
-            accent: .controlAccentColor,
-            accentText: .white,
-            hardwareAccent: .controlAccentColor,
-            danger: .systemRed,
-            isDark: systemDark,
-            fontFamily: fontFamily,
-            sourceLabel: "System"
+    /// Canonical Gruvbox Dark palette matching the Linux GTK modal 1:1 with zero filesystem I/O.
+    static var gruvboxDark: ThemeStyle {
+        ThemeStyle(
+            cardBackground: srgb(0x282828),        // bg0
+            surfaceBackground: srgb(0x3C3836),     // bg1
+            backdropColor: srgb(0x141617, alpha: 0.55),
+            previewBackdropColor: srgb(0x141617),
+            primaryText: srgb(0xEBDBB2),           // fg1
+            secondaryText: srgb(0xBDAE93),         // fg3
+            border: srgb(0x665C54),                // bg3
+            accent: srgb(0x83A598),                // bright_blue
+            accentText: srgb(0x1D2021),            // bg0_h
+            hardwareAccent: srgb(0x8EC07C),        // bright_aqua
+            danger: srgb(0xFB4934),                // bright_red
+            isDark: true,
+            fontFamilies: [
+                "JetBrainsMono Nerd Font",
+                "JetBrainsMono NF",
+                "JetBrains Mono",
+            ],
+            sourceLabel: "Gruvbox Dark"
         )
     }
 
     func monoFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
-        if let family = fontFamily, !family.isEmpty {
-            let weightValue: Int
-            let traits: NSFontTraitMask
-            switch weight {
-            case .bold, .heavy, .black:
-                weightValue = 9
-                traits = .boldFontMask
-            case .semibold, .medium:
-                weightValue = 7
-                traits = .boldFontMask
-            default:
-                weightValue = 5
-                traits = []
-            }
+        let weightValue: Int
+        let traits: NSFontTraitMask
+        switch weight {
+        case .bold, .heavy, .black:
+            weightValue = 9
+            traits = .boldFontMask
+        case .semibold, .medium:
+            weightValue = 7
+            traits = .boldFontMask
+        default:
+            weightValue = 5
+            traits = []
+        }
+
+        for family in fontFamilies where !family.isEmpty {
             if let matched = NSFontManager.shared.font(
                 withFamily: family,
                 traits: traits,
@@ -496,31 +310,16 @@ struct ThemeStyle {
     }
 
     func uiFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
-        if let family = fontFamily, !family.isEmpty {
+        if !fontFamilies.isEmpty {
             return monoFont(size: size, weight: weight)
         }
         return NSFont.systemFont(ofSize: size, weight: weight)
     }
 
-    static func colorFromHex(_ raw: String) -> NSColor? {
-        var hex = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if hex.hasPrefix("#") { hex.removeFirst() }
-        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
-        let r = CGFloat((value >> 16) & 0xFF) / 255.0
-        let g = CGFloat((value >> 8) & 0xFF) / 255.0
-        let b = CGFloat(value & 0xFF) / 255.0
-        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
-    }
-
-    static func relativeLuminance(_ color: NSColor) -> CGFloat {
-        guard let c = color.usingColorSpace(.sRGB) else { return 0.2 }
-        return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
-    }
-
-    static func blend(_ a: NSColor, toward b: NSColor, fraction: CGFloat) -> NSColor {
-        guard let ca = a.usingColorSpace(.sRGB), let cb = b.usingColorSpace(.sRGB) else {
-            return a
-        }
-        return ca.blended(withFraction: fraction, of: cb) ?? ca
+    static func srgb(_ hex: UInt32, alpha: CGFloat = 1.0) -> NSColor {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(hex & 0xFF) / 255.0
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
     }
 }

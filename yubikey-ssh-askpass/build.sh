@@ -23,6 +23,11 @@ info() { printf '\033[0;34m[build]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[0;32m[ok]\033[0m    %s\n' "$*"; }
 err()  { printf '\033[0;31m[err]\033[0m   %s\n' "$*" >&2; }
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    err "Do not run build.sh as root (sudo); build artifacts must be owned by your user account"
+    exit 1
+fi
+
 chmod 700 \
     "$ROOT_DIR/macos/yubikey-ssh-agent-start" \
     "$ROOT_DIR/macos/yubikey-git-ssh-sign" \
@@ -54,8 +59,8 @@ if [[ "$OSTYPE" == darwin* ]]; then
 
     STAGE_APP="$BUILD_DIR/.YubiKeyAskpass.app.staging.$$"
     OLD_APP="$BUILD_DIR/.YubiKeyAskpass.app.old.$$"
-    rm -rf "$STAGE_APP" "$OLD_APP"
-    trap 'rm -rf "$STAGE_APP" "$OLD_APP"' EXIT
+    rm -rf "$STAGE_APP" "$OLD_APP" 2>/dev/null || true
+    trap 'rm -rf "$STAGE_APP" "$OLD_APP" 2>/dev/null || true' EXIT
 
     mkdir -p "$STAGE_APP/Contents/MacOS"
     STAGE_BIN="$STAGE_APP/Contents/MacOS/yubikey-ssh-askpass"
@@ -84,11 +89,16 @@ if [[ "$OSTYPE" == darwin* ]]; then
     "${CLEAN_APPLE_ENV[@]}" /usr/bin/codesign --verify --deep --strict "$STAGE_APP"
 
     # Atomic swap of signed & verified bundle (prevents unsigned-window races and vnode CS SIGKILL)
+    if [[ -e "$APP_DIR" && ! -O "$APP_DIR" ]]; then
+        err "$APP_DIR is not owned by $(id -un); remove it once with: sudo rm -rf '$APP_DIR'"
+        exit 1
+    fi
     if [[ -d "$APP_DIR" ]]; then
         mv "$APP_DIR" "$OLD_APP"
     fi
     mv "$STAGE_APP" "$APP_DIR"
-    rm -rf "$OLD_APP"
+    rm -rf "$OLD_APP" 2>/dev/null \
+        || printf '\033[0;33m[warn]\033[0m   Could not remove old bundle %s (remove with sudo rm -rf)\n' "$OLD_APP" >&2
     trap - EXIT
     ok "Built & signed (Hardened Runtime): $MACOS_BIN"
 else
@@ -115,7 +125,8 @@ fi
 if command -v python3 >/dev/null 2>&1; then
     TMP_PYCACHE="$(mktemp -d "${TMPDIR:-/tmp}/yubikey-pycache.XXXXXX")"
     trap 'rm -rf "$TMP_PYCACHE"' EXIT
-    PYTHONPYCACHEPREFIX="$TMP_PYCACHE" python3 -I -m py_compile "$ROOT_DIR/linux/yubikey-ssh-askpass"
+    python3 -I -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+        "$ROOT_DIR/linux/yubikey-ssh-askpass" "$TMP_PYCACHE/askpass.pyc"
     rm -rf "$TMP_PYCACHE"
     trap - EXIT
 fi

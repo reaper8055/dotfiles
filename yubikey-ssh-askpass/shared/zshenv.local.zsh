@@ -10,9 +10,9 @@ unset SSH_ASKPASS SSH_ASKPASS_REQUIRE SSH_ASKPASS_PROMPT
 if [[ "$OSTYPE" == darwin* ]]; then
     typeset -U path
     if [[ -d /opt/homebrew/bin ]]; then
-        path=(/opt/homebrew/bin /opt/homebrew/sbin $path)
+        (( ${path[(Ie)/opt/homebrew/bin]} )) || path=(/opt/homebrew/bin /opt/homebrew/sbin $path)
     elif [[ -d /usr/local/bin ]]; then
-        path=(/usr/local/bin /usr/local/sbin $path)
+        (( ${path[(Ie)/usr/local/bin]} )) || path=(/usr/local/bin /usr/local/sbin $path)
     fi
     export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
 elif [[ "$OSTYPE" == linux* ]]; then

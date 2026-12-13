@@ -12,7 +12,6 @@ func logDiagnostic(_ message: String) {
 }
 
 enum AskpassConstants {
-    static let maxConfigBytes: Int = 262_144
     static let maxPromptBytes: Int = 4_096
     static let watchPipeEnvKey: String = "_YUBIKEY_WATCH_FD"
 
@@ -111,10 +110,16 @@ func parseLaunchDecision(
 
     // CLI-only headless self-test & offscreen preview modes (gated behind YUBIKEY_ASKPASS_CLI=1)
     if isCliMode && !hasAskpassPromptEnv {
-        if args == ["--self-test"] {
+        if args.first == "--self-test" {
+            guard args.count == 1 else {
+                return .invalidArguments("Unexpected arguments after --self-test")
+            }
             return .selfTest
         }
-        if args.count == 2 && args[0] == "--render-preview" {
+        if args.first == "--render-preview" {
+            guard args.count == 2, !args[1].isEmpty else {
+                return .invalidArguments("Usage: --render-preview <output-dir>")
+            }
             return .renderPreview(outputDir: args[1])
         }
     }
@@ -124,8 +129,8 @@ func parseLaunchDecision(
     var timeoutOverride: Int?
     var watchPromptFD: Int32?
 
-    if !hasAskpassPromptEnv, args.first == "--watch-sk-helper", args.count >= 2 {
-        guard let agentPID = pid_t(args[1]), agentPID > 1 else {
+    if !hasAskpassPromptEnv, args.first == "--watch-sk-helper" {
+        guard args.count >= 2, let agentPID = pid_t(args[1]), agentPID > 1 else {
             return .earlyExit(0)
         }
         let prevPID: pid_t? = (args.count >= 3 ? pid_t(args[2]) : nil).flatMap { $0 > 1 ? $0 : nil }
@@ -139,7 +144,8 @@ func parseLaunchDecision(
             var sawTimeoutOption = false
             var foundPromptArg = false
             while idx < args.count {
-                if args[idx] == "--timeout" {
+                let arg = args[idx]
+                if arg == "--timeout" {
                     sawTimeoutOption = true
                     guard idx + 1 < args.count, let secs = Int(args[idx + 1]) else {
                         return .invalidArguments("Invalid or missing integer value for --timeout")
@@ -149,11 +155,25 @@ func parseLaunchDecision(
                         AskpassConstants.maxTimeoutSeconds
                     )
                     idx += 2
+                } else if !hasAskpassPromptEnv && arg == "--" {
+                    idx += 1
+                    if idx < args.count {
+                        promptText = args[idx]
+                        foundPromptArg = true
+                        idx += 1
+                    }
+                    break
+                } else if !hasAskpassPromptEnv && arg.hasPrefix("--") {
+                    return .invalidArguments("Unknown CLI option: \(arg)")
                 } else {
-                    promptText = args[idx]
+                    promptText = arg
                     foundPromptArg = true
+                    idx += 1
                     break
                 }
+            }
+            if !hasAskpassPromptEnv && idx < args.count {
+                return .invalidArguments("Unexpected trailing argument: \(args[idx])")
             }
             if sawTimeoutOption && !foundPromptArg {
                 return .invalidArguments("Missing prompt argument after --timeout")

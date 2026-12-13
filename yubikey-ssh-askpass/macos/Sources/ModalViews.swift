@@ -39,6 +39,9 @@ struct PromptCardViewModel: Equatable, Sendable {
         } else if let comment = parsed.keyComment {
             self.badgePrimary = comment
             self.badgeSuffix = "•  OpenSSH Agent Confirm"
+        } else if parsed.isAuthenticatorPIN {
+            self.badgePrimary = "FIDO2"
+            self.badgeSuffix = "•  OpenSSH FIDO2"
         } else {
             self.badgePrimary = nil
             self.badgeSuffix = "•  OpenSSH Key"
@@ -469,7 +472,7 @@ final class PromptCardView: NSView {
             banner.addSubview(bannerRow)
 
             let warnLbl = makeLabel(
-                "Secure Keyboard Input held by another app — protection degraded",
+                "Secure Keyboard Input unavailable — protection degraded",
                 font: style.uiFont(size: 10.5, weight: .medium),
                 color: style.danger
             )

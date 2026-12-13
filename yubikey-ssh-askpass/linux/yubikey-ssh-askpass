@@ -6,14 +6,15 @@ Single-file deployment with isolated mode (-I) is intentional: prevents PATH,
 PYTHONPATH, PYTHONHOME, and user-site .pth code execution before line 1 and
 avoids git-worktree __pycache__ pollution when symlinked into ~/.local/libexec/.
 
-Backends (auto-dispatched, fail-closed, zero hardcoded color themes):
+Backends (auto-dispatched, fail-closed, built-in Gruvbox Dark theme with zero config file I/O):
   Tier 1 (GNOME Wayland & X11): Direct Gcr.SystemPrompt -> org.gnome.keyring.SystemPrompter
       (native Mutter compositor ModalDialog / Main.pushModal; follows GNOME Shell theme)
   Tier 2 (Non-GNOME Wayland - Sway, Hyprland, KDE, River): GtkLayerShell
       (per-monitor Layer.OVERLAY shields with exclusive_zone=-1 + KeyboardMode.EXCLUSIVE;
-       follows Ghostty theme/font dynamically or native GTK theme)
+       built-in Gruvbox Dark CSS styling)
   Tier 3 (Non-GNOME X11 - i3, XFCE, bspwm): Per-monitor override-redirect POPUP shields
-      + synchronous t=0ms Gdk.Seat.grab(ALL) before enabling PIN entry (fail-closed)
+      + synchronous t=0ms Gdk.Seat.grab(ALL) before enabling PIN entry (fail-closed;
+       built-in Gruvbox Dark CSS styling)
 """
 
 from __future__ import annotations
@@ -90,11 +91,11 @@ if __name__ == "__main__":
 
 from dataclasses import dataclass
 from enum import Enum
+import fcntl
 from pathlib import Path
 import re
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -131,12 +132,16 @@ TRUSTED_SK_HELPER_PREFIXES = (
     "/run/current-system/sw/",
 )
 
-MAX_CONFIG_BYTES = 262_144
 MAX_PROMPT_BYTES = 4_096
 WATCH_PIPE_ENV_KEY = "_YUBIKEY_WATCH_FD"
 MIN_TIMEOUT_SEC = 1
 MAX_TIMEOUT_SEC = 120
-SAFE_FONT_RE = re.compile(r"^[A-Za-z0-9 _+.-]{1,80}$")
+SAFE_FONT_RE = re.compile(r"\A[A-Za-z0-9 _+.-]{1,80}\Z")
+SAFE_HEX_RE = re.compile(r"\A#[0-9a-fA-F]{6}\Z")
+_RGBA_OCTET_PAT = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+SAFE_RGBA_RE = re.compile(
+    rf"\Argba\(\s*{_RGBA_OCTET_PAT}\s*,\s*{_RGBA_OCTET_PAT}\s*,\s*{_RGBA_OCTET_PAT}\s*,\s*(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+)\s*\)\Z"
+)
 
 # Strictly anchored OpenSSH 10.x local prompt templates (anti-phishing)
 RE_TOUCH = re.compile(
@@ -243,9 +248,15 @@ def _read_verified_proc_exe(
 
 
 def is_trusted_openssh_caller(ppid: int, cli_mode: bool) -> bool:
-    # Always reject direct outbound `ssh` parent even if YUBIKEY_ASKPASS_CLI=1 leaked into shell env
+    # Always reject direct outbound ssh/sftp/scp/git parent even if YUBIKEY_ASKPASS_CLI=1 leaked into shell env
     raw_exe = _read_proc_exe_raw(ppid)
-    if raw_exe is not None and os.path.basename(raw_exe) == "ssh":
+    if raw_exe is not None and os.path.basename(raw_exe) in (
+        "ssh",
+        "sftp",
+        "scp",
+        "git",
+        "git-remote-https",
+    ):
         return False
     if cli_mode:
         return True
@@ -389,6 +400,9 @@ class PromptCopy:
         elif parsed.key_comment:
             badge_primary = parsed.key_comment
             badge_suffix = "•  OpenSSH Agent Confirm"
+        elif parsed.is_authenticator_pin:
+            badge_primary = "FIDO2"
+            badge_suffix = "•  OpenSSH FIDO2"
         else:
             badge_primary = None
             badge_suffix = "•  OpenSSH Key"
@@ -511,8 +525,14 @@ def parse_launch_decision(argv: list[str], env: dict[str, str], orig_ppid: int) 
     cli_mode = env.get("YUBIKEY_ASKPASS_CLI") == "1"
     has_askpass_prompt_env = "SSH_ASKPASS_PROMPT" in env
 
-    # M3: Gate --self-test strictly behind YUBIKEY_ASKPASS_CLI=1 (never triggered by OpenSSH argv[1])
-    if cli_mode and not has_askpass_prompt_env and args == ["--self-test"]:
+    # M3/L1: Gate --self-test strictly behind YUBIKEY_ASKPASS_CLI=1 (never triggered by OpenSSH argv[1])
+    if cli_mode and not has_askpass_prompt_env and args and args[0] == "--self-test":
+        if len(args) != 1:
+            return LaunchDecision(
+                action="invalid_args",
+                exit_code=2,
+                error_message="Unexpected arguments after --self-test",
+            )
         return LaunchDecision(action="self_test")
 
     mode = PromptMode.PIN
@@ -521,7 +541,9 @@ def parse_launch_decision(argv: list[str], env: dict[str, str], orig_ppid: int) 
     agent_pid_arg: Optional[int] = None
     watch_prompt_fd: Optional[int] = None
 
-    if not has_askpass_prompt_env and args and args[0] == "--watch-sk-helper" and len(args) >= 2:
+    if not has_askpass_prompt_env and args and args[0] == "--watch-sk-helper":
+        if len(args) < 2:
+            return LaunchDecision(action="early_exit", exit_code=0)
         mode = PromptMode.WATCH
         try:
             agent_pid_arg = int(args[1])
@@ -555,10 +577,30 @@ def parse_launch_decision(argv: list[str], env: dict[str, str], orig_ppid: int) 
                             error_message="Invalid integer value for --timeout",
                         )
                     i += 2
+                elif not has_askpass_prompt_env and args[i] == "--":
+                    i += 1
+                    if i < len(args):
+                        prompt_text = args[i]
+                        found_prompt = True
+                        i += 1
+                    break
+                elif not has_askpass_prompt_env and args[i].startswith("--"):
+                    return LaunchDecision(
+                        action="invalid_args",
+                        exit_code=2,
+                        error_message=f"Unknown CLI option: {args[i]}",
+                    )
                 else:
                     prompt_text = args[i]
                     found_prompt = True
+                    i += 1
                     break
+            if not has_askpass_prompt_env and i < len(args):
+                return LaunchDecision(
+                    action="invalid_args",
+                    exit_code=2,
+                    error_message=f"Unexpected trailing argument: {args[i]}",
+                )
             if saw_timeout and not found_prompt:
                 return LaunchDecision(
                     action="invalid_args",
@@ -617,434 +659,150 @@ def parse_launch_decision(argv: list[str], env: dict[str, str], orig_ppid: int) 
 
 
 # ---------------------------------------------------------------------------
-# Safe Non-Blocking File Reader & Dynamic Ghostty Theme Resolver
+# Built-In Gruvbox Dark Theme (Zero Runtime Config File I/O)
 # ---------------------------------------------------------------------------
 
-def is_valid_theme_name(name: str) -> bool:
-    if not name or len(name) > 128 or name.startswith("."):
-        return False
-    if any(bad in name for bad in ("/", "\\", "..", "\0")):
-        return False
-    return True
-
-
-def _read_small_regular_file(path: Path, max_bytes: int = MAX_CONFIG_BYTES) -> Optional[str]:
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_uid not in (os.getuid(), 0):
-            return None
-        if st.st_size < 0 or st.st_size > max_bytes:
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        while total <= max_bytes:
-            data = os.read(fd, 4096)
-            if not data:
-                break
-            total += len(data)
-            if total > max_bytes:
-                return None
-            chunks.append(data)
-        raw_bytes = b"".join(chunks)
-        # Reject binary files containing NUL bytes while allowing non-ASCII text comments
-        if b"\x00" in raw_bytes:
-            return None
-        return raw_bytes.decode("utf-8", errors="replace")
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-def _dedupe_paths(paths: list[Path]) -> list[Path]:
-    seen: set[Path] = set()
-    out: list[Path] = []
-    for p in paths:
-        if p not in seen:
-            seen.add(p)
-            out.append(p)
-    return out
-
-
-def _detect_system_prefer_dark() -> bool:
-    gtk_theme = os.environ.get("GTK_THEME", "")
-    if gtk_theme:
-        lower = gtk_theme.lower()
-        if ":light" in lower:
-            return False
-        if ":dark" in lower:
-            return True
-    try:
-        from gi.repository import Gio, GLib  # type: ignore
-
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        res = bus.call_sync(
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.Settings",
-            "Read",
-            GLib.Variant("(ss)", ("org.freedesktop.appearance", "color-scheme")),
-            None,
-            Gio.DBusCallFlags.NONE,
-            250,
-            None,
-        )
-        val = res.unpack()[0]
-        if isinstance(val, int):
-            if val == 2:
-                return False
-            if val == 1:
-                return True
-    except Exception:
-        pass
-    return True
-
-
 @dataclass(frozen=True)
-class ResolvedTheme:
-    background: Optional[str]
-    surface: Optional[str]
-    foreground: Optional[str]
-    secondary: Optional[str]
-    border: Optional[str]
-    accent: Optional[str]
-    accent_text: Optional[str]
-    hardware_accent: Optional[str]
-    danger: Optional[str]
-    font_family: Optional[str]
+class ThemeSpec:
+    background: str
+    surface: str
+    backdrop: str
+    foreground: str
+    secondary: str
+    border: str
+    accent: str
+    accent_text: str
+    hardware_accent: str
+    danger: str
+    font_families: tuple[str, ...]
     source: str
 
 
-def _parse_hex(raw: Optional[str]) -> Optional[tuple[int, int, int]]:
-    if not raw:
-        return None
-    s = raw.strip().lstrip("#")
-    if len(s) != 6:
-        return None
-    try:
-        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
-    except ValueError:
-        return None
+GRUVBOX_DARK_THEME = ThemeSpec(
+    background="#282828",        # bg0
+    surface="#3c3836",           # bg1
+    backdrop="rgba(20, 22, 23, 0.55)",
+    foreground="#ebdbb2",        # fg1
+    secondary="#bdae93",         # fg3
+    border="#665c54",            # bg3
+    accent="#83a598",            # bright_blue
+    accent_text="#1d2021",       # bg0_h
+    hardware_accent="#8ec07c",   # bright_aqua
+    danger="#fb4934",            # bright_red
+    font_families=("JetBrainsMono Nerd Font", "JetBrainsMono NF", "JetBrains Mono"),
+    source="Gruvbox Dark",
+)
 
 
-def _fmt_hex(rgb: tuple[int, int, int]) -> str:
-    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+def build_gtk_css(theme: ThemeSpec = GRUVBOX_DARK_THEME) -> str:
+    """Build CSS from a validated ThemeSpec (strictly sanitized against CSS injection)."""
+    for field_name in (
+        "background",
+        "surface",
+        "foreground",
+        "secondary",
+        "border",
+        "accent",
+        "accent_text",
+        "hardware_accent",
+        "danger",
+    ):
+        value = getattr(theme, field_name)
+        if not isinstance(value, str) or not SAFE_HEX_RE.match(value):
+            raise ValueError(f"Invalid hex color for theme.{field_name}: {value!r}")
 
+    if not isinstance(theme.backdrop, str) or not SAFE_RGBA_RE.match(theme.backdrop):
+        raise ValueError(f"Invalid rgba backdrop color: {theme.backdrop!r}")
 
-def _blend(a: tuple[int, int, int], b: tuple[int, int, int], frac: float) -> tuple[int, int, int]:
-    return (
-        int(round(a[0] + (b[0] - a[0]) * frac)),
-        int(round(a[1] + (b[1] - a[1]) * frac)),
-        int(round(a[2] + (b[2] - a[2]) * frac)),
-    )
+    safe_fonts = [f for f in theme.font_families if isinstance(f, str) and SAFE_FONT_RE.match(f)]
+    if safe_fonts:
+        quoted = ", ".join(f'"{f}"' for f in safe_fonts)
+        font_rule = f"font-family: {quoted}, monospace;"
+    else:
+        font_rule = "font-family: monospace;"
 
-
-def _luminance(rgb: tuple[int, int, int]) -> float:
-    return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
-
-
-def _parse_ghostty_file(path: Path) -> Optional[tuple[dict[str, str], dict[int, str], Optional[str]]]:
-    text = _read_small_regular_file(path)
-    if text is None:
-        return None
-    values: dict[str, str] = {}
-    palette: dict[int, str] = {}
-    first_font: Optional[str] = None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-            val = val[1:-1]
-        if key == "palette":
-            if "=" in val:
-                idx_s, hex_s = val.split("=", 1)
-                try:
-                    palette[int(idx_s.strip())] = hex_s.strip()
-                except ValueError:
-                    pass
-        elif key == "font-family":
-            if first_font is None and val:
-                first_font = val
-        elif key and val:
-            values[key] = val
-    return values, palette, first_font
-
-
-def _resolve_conditional_theme(raw: str, prefer_dark: bool = True) -> str:
-    if "dark:" not in raw and "light:" not in raw:
-        return raw
-    wanted = "dark:" if prefer_dark else "light:"
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    for part in parts:
-        if part.startswith(wanted):
-            return part[len(wanted):].strip()
-    if parts:
-        first = parts[0]
-        return first.split(":", 1)[1].strip() if ":" in first else first
-    return raw
-
-
-def resolve_ghostty_theme(
-    config_override: Optional[Path] = None,
-    extra_theme_dirs: Optional[list[Path]] = None,
-    cli_mode: bool = False,
-    prefer_dark: Optional[bool] = None,
-) -> ResolvedTheme:
-    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    raw_candidates: list[Path] = []
-    if config_override is not None:
-        raw_candidates.append(config_override)
-    if cli_mode:
-        env_cfg = os.environ.get("GHOSTTY_CONFIG_PATH")
-        if env_cfg:
-            raw_candidates.append(Path(env_cfg))
-    raw_candidates.extend([
-        xdg_config / "ghostty" / "config",
-        Path.home() / ".config" / "ghostty" / "config",
-    ])
-    candidates = _dedupe_paths(raw_candidates)
-
-    direct_values: dict[str, str] = {}
-    direct_palette: dict[int, str] = {}
-    font_family: Optional[str] = None
-    theme_name: Optional[str] = None
-
-    for cfg in candidates:
-        parsed = _parse_ghostty_file(cfg)
-        if parsed is not None:
-            direct_values, direct_palette, font_family = parsed
-            theme_name = direct_values.get("theme")
-            break
-
-    if theme_name:
-        is_dark_pref = _detect_system_prefer_dark() if prefer_dark is None else prefer_dark
-        theme_name = _resolve_conditional_theme(theme_name, prefer_dark=is_dark_pref)
-
-    theme_values: dict[str, str] = {}
-    theme_palette: dict[int, str] = {}
-    source_name = "System"
-
-    if theme_name and is_valid_theme_name(theme_name):
-        raw_dirs: list[Path] = []
-        if extra_theme_dirs:
-            raw_dirs.extend(extra_theme_dirs)
-        raw_dirs.extend([
-            xdg_config / "ghostty" / "themes",
-            Path.home() / ".config" / "ghostty" / "themes",
-            Path.home() / ".local" / "share" / "ghostty" / "themes",
-            Path("/usr/share/ghostty/themes"),
-            Path("/usr/local/share/ghostty/themes"),
-        ])
-        for tdir in _dedupe_paths(raw_dirs):
-            parsed = _parse_ghostty_file(tdir / theme_name)
-            if parsed is not None:
-                theme_values, theme_palette, _ = parsed
-                source_name = theme_name
-                break
-
-    theme_values.update(direct_values)
-    theme_palette.update(direct_palette)
-
-    bg_rgb = _parse_hex(theme_values.get("background"))
-    fg_rgb = _parse_hex(theme_values.get("foreground"))
-
-    # Sanitize font_family strictly against CSS injection
-    safe_font = font_family if (font_family and SAFE_FONT_RE.match(font_family)) else None
-
-    if bg_rgb is not None and fg_rgb is not None:
-        is_dark = _luminance(bg_rgb) < 0.5
-        surface_rgb = _blend(bg_rgb, fg_rgb, 0.08 if is_dark else 0.06)
-        border_rgb = _parse_hex(theme_palette.get(8)) or _blend(bg_rgb, fg_rgb, 0.22)
-        accent_rgb = (
-            _parse_hex(theme_palette.get(4))
-            or _parse_hex(theme_values.get("cursor-color"))
-            or fg_rgb
-        )
-        hw_rgb = (
-            _parse_hex(theme_palette.get(6))
-            or _parse_hex(theme_palette.get(2))
-            or accent_rgb
-        )
-        # Never fall back danger color to accent_rgb — anti-phishing alerts MUST stand out red
-        danger_rgb = _parse_hex(theme_palette.get(1)) or (204, 51, 51)
-        accent_text_rgb = _blend(bg_rgb, (0, 0, 0), 0.25) if _luminance(accent_rgb) > 0.45 else (255, 255, 255)
-        secondary_rgb = _blend(fg_rgb, bg_rgb, 0.28)
-        return ResolvedTheme(
-            background=_fmt_hex(bg_rgb),
-            surface=_fmt_hex(surface_rgb),
-            foreground=_fmt_hex(fg_rgb),
-            secondary=_fmt_hex(secondary_rgb),
-            border=_fmt_hex(border_rgb),
-            accent=_fmt_hex(accent_rgb),
-            accent_text=_fmt_hex(accent_text_rgb),
-            hardware_accent=_fmt_hex(hw_rgb),
-            danger=_fmt_hex(danger_rgb),
-            font_family=safe_font,
-            source=source_name if source_name != "System" else "Ghostty",
-        )
-
-    # Pure GTK system theme fallback (zero hardcoded hex colors)
-    return ResolvedTheme(
-        background=None,
-        surface=None,
-        foreground=None,
-        secondary=None,
-        border=None,
-        accent=None,
-        accent_text=None,
-        hardware_accent=None,
-        danger=None,
-        font_family=safe_font,
-        source="System",
-    )
-
-
-def build_gtk_css(theme: ResolvedTheme) -> str:
-    """Build CSS from sanitized Ghostty theme values, or minimal structural CSS inheriting GTK colors."""
-    safe_font = theme.font_family if (theme.font_family and SAFE_FONT_RE.match(theme.font_family)) else None
-    font_rule = f'font-family: "{safe_font}", monospace;' if safe_font else ""
-    if theme.background and theme.foreground:
-        return f"""
-        .yk-shield {{
-            background-color: rgba(0, 0, 0, 0.52);
-        }}
-        .yk-card {{
-            background-color: {theme.background};
-            color: {theme.foreground};
-            border: 1.5px solid {theme.border};
-            border-radius: 14px;
-            padding: 22px 24px;
-            {font_rule}
-        }}
-        .yk-card-danger {{
-            border: 2px solid {theme.danger};
-        }}
-        .yk-title {{
-            font-size: 16px;
-            font-weight: bold;
-            color: {theme.foreground};
-        }}
-        .yk-title-danger {{
-            color: {theme.danger};
-        }}
-        .yk-subtitle {{
-            font-size: 12px;
-            color: {theme.secondary};
-        }}
-        .yk-pill {{
-            background-color: {theme.surface};
-            border: 1px solid {theme.border};
-            border-radius: 9px;
-            padding: 10px 12px;
-        }}
-        .yk-badge {{
-            font-size: 11px;
-            font-weight: bold;
-            color: {theme.hardware_accent};
-        }}
-        .yk-fp {{
-            font-size: 12px;
-            color: {theme.foreground};
-        }}
-        .yk-entry {{
-            background-color: {theme.surface};
-            color: {theme.foreground};
-            border: 1.5px solid {theme.accent};
-            border-radius: 8px;
-            padding: 8px 10px;
-            font-size: 14px;
-        }}
-        .yk-entry-danger {{
-            border: 1.5px solid {theme.danger};
-        }}
-        .yk-hint {{
-            font-size: 10.5px;
-            color: {theme.secondary};
-        }}
-        .yk-btn-cancel {{
-            background-image: none;
-            background-color: {theme.surface};
-            color: {theme.foreground};
-            border: 1px solid {theme.border};
-            border-radius: 8px;
-            padding: 7px 18px;
-        }}
-        .yk-btn-primary {{
-            background-image: none;
-            background-color: {theme.accent};
-            color: {theme.accent_text};
-            border: 1px solid {theme.accent};
-            border-radius: 8px;
-            padding: 7px 18px;
-            font-weight: bold;
-        }}
-        .yk-btn-danger {{
-            background-image: none;
-            background-color: {theme.danger};
-            color: {theme.accent_text};
-            border: 1px solid {theme.danger};
-            border-radius: 8px;
-            padding: 7px 18px;
-            font-weight: bold;
-        }}
-        """
-
-    # Unmodified GTK system theme classes (uses semantic @borders / @error_color; zero hardcoded hex)
     return f"""
     .yk-shield {{
-        background-color: rgba(0, 0, 0, 0.52);
+        background-color: {theme.backdrop};
     }}
     .yk-card {{
+        background-color: {theme.background};
+        color: {theme.foreground};
+        border: 1.5px solid {theme.border};
         border-radius: 14px;
         padding: 22px 24px;
         {font_rule}
     }}
     .yk-card-danger {{
-        border: 2px solid @error_color;
+        border: 2px solid {theme.danger};
     }}
     .yk-title {{
         font-size: 16px;
         font-weight: bold;
+        color: {theme.foreground};
     }}
     .yk-title-danger {{
-        color: @error_color;
+        color: {theme.danger};
     }}
     .yk-subtitle {{
         font-size: 12px;
-        opacity: 0.75;
+        color: {theme.secondary};
     }}
     .yk-pill {{
+        background-color: {theme.surface};
+        border: 1px solid {theme.border};
         border-radius: 9px;
         padding: 10px 12px;
-        border: 1px solid @borders;
     }}
     .yk-badge {{
         font-size: 11px;
         font-weight: bold;
+        color: {theme.hardware_accent};
     }}
     .yk-fp {{
         font-size: 12px;
+        color: {theme.foreground};
+    }}
+    .yk-entry {{
+        background-color: {theme.surface};
+        color: {theme.foreground};
+        border: 1.5px solid {theme.accent};
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 14px;
     }}
     .yk-entry-danger {{
-        border: 1.5px solid @error_color;
+        border: 1.5px solid {theme.danger};
     }}
     .yk-hint {{
         font-size: 10.5px;
-        opacity: 0.72;
+        color: {theme.secondary};
+    }}
+    .yk-btn-cancel {{
+        background-image: none;
+        background-color: {theme.surface};
+        color: {theme.foreground};
+        border: 1px solid {theme.border};
+        border-radius: 8px;
+        padding: 7px 18px;
+    }}
+    .yk-btn-primary {{
+        background-image: none;
+        background-color: {theme.accent};
+        color: {theme.accent_text};
+        border: 1px solid {theme.accent};
+        border-radius: 8px;
+        padding: 7px 18px;
+        font-weight: bold;
+    }}
+    .yk-btn-danger {{
+        background-image: none;
+        background-color: {theme.danger};
+        color: {theme.accent_text};
+        border: 1px solid {theme.danger};
+        border-radius: 8px;
+        padding: 7px 18px;
+        font-weight: bold;
     }}
     """
 
@@ -1187,11 +945,13 @@ class LifecycleController:
         def _watchdog() -> None:
             deadline = time.monotonic() + clamped_timeout
             while True:
-                time.sleep(0.5)
+                time.sleep(0.15)
                 if watched_ppid > 1:
-                    if check_direct_ppid and os.getppid() != watched_ppid:
-                        self.request_exit(1, is_explicit_cancel=False)
-                        return
+                    if check_direct_ppid:
+                        cur_ppid = os.getppid()
+                        if cur_ppid <= 1 or cur_ppid != watched_ppid:
+                            self.request_exit(1, is_explicit_cancel=False)
+                            return
                     try:
                         os.kill(watched_ppid, 0)
                     except ProcessLookupError:
@@ -1346,12 +1106,29 @@ def read_watch_prompt_pipe(fd: int) -> Optional[str]:
 
 
 def spawn_detached_watcher(agent_pid: int, prompt: str) -> None:
-    script = os.path.realpath(sys.argv[0])
+    script = os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0] else __file__)
     try:
         r_fd, w_fd = os.pipe()
     except OSError as exc:
         _log_err(f"pipe() failed while spawning post-PIN touch watcher: {exc.strerror}")
         return
+
+    if r_fd < 3:
+        try:
+            dup_fd = fcntl.fcntl(r_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        except OSError as exc:
+            for fd_to_close in (r_fd, w_fd):
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+            _log_err(f"fcntl(F_DUPFD_CLOEXEC) failed while spawning post-PIN touch watcher: {exc.strerror}")
+            return
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+        r_fd = dup_fd
 
     try:
         os.set_blocking(w_fd, False)
@@ -1703,7 +1480,10 @@ def run_gcr_backend(
     cli_mode: bool,
 ) -> Optional[int]:
     """Returns exit code if Gcr.SystemPrompt handled the prompt, or None to trigger fallback."""
-    import gi  # type: ignore
+    try:
+        import gi  # type: ignore
+    except (ImportError, RuntimeError):
+        return None
 
     gcr_loaded = False
     for ver in ("4", "3"):
@@ -1716,7 +1496,10 @@ def run_gcr_backend(
     if not gcr_loaded:
         return None
 
-    from gi.repository import Gcr, Gio, GLib  # type: ignore
+    try:
+        from gi.repository import Gcr, Gio, GLib  # type: ignore
+    except (ImportError, ValueError, RuntimeError):
+        return None
 
     return GcrPromptRunner(
         mode, parsed, copy, lifecycle, latched, trusted_caller, cli_mode, Gcr, Gio, GLib
@@ -1733,7 +1516,7 @@ class GtkModalController:
         mode: PromptMode,
         parsed: ParsedPrompt,
         copy: PromptCopy,
-        theme: ResolvedTheme,
+        theme: ThemeSpec,
         lifecycle: LifecycleController,
         latched: Optional[SkHelperTarget],
         trusted_caller: bool,
@@ -1981,6 +1764,8 @@ class GtkModalController:
                     self.primary_win.hide()
                     self.layer_shell.set_monitor(self.primary_win, new_primary)
                     self.primary_win.show_all()
+                    if self.entry is not None:
+                        self.entry.grab_focus()
             else:
                 # M3: On X11, always re-apply geometry in case xrandr resized/shifted same monitor
                 self.primary_mon = new_primary
@@ -2078,17 +1863,23 @@ def run_gtk_backend(
     mode: PromptMode,
     parsed: ParsedPrompt,
     copy: PromptCopy,
-    theme: ResolvedTheme,
+    theme: ThemeSpec,
     lifecycle: LifecycleController,
     latched: Optional[SkHelperTarget],
     trusted_caller: bool,
     cli_mode: bool,
 ) -> int:
-    import gi  # type: ignore
+    # H2: Ensure PyGObject's automatic Gtk.init_check(sys.argv) NEVER parses prompt text as GTK options
+    sys.argv = sys.argv[:1] if sys.argv else ["yubikey-ssh-askpass"]
+    try:
+        import gi  # type: ignore
 
-    gi.require_version("Gtk", "3.0")
-    gi.require_version("Gdk", "3.0")
-    from gi.repository import Gdk, GLib, Gtk  # type: ignore
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, GLib, Gtk  # type: ignore
+    except (ImportError, ValueError, RuntimeError):
+        _log_err("GTK3 backend unavailable or display initialization failed; failing closed")
+        return 1
 
     layer_shell: Any = None
     try:
@@ -2142,11 +1933,34 @@ def run_self_test() -> int:
     assert sigterm_exit_code(PromptMode.CONFIRM) == 1
     assert sigterm_exit_code(PromptMode.PIN) == 1
 
-    # 2. M2/M3: Pure launch parser & CLI gating invariants
+    # 2. M2/M3/L1/H2: Pure launch parser, CLI gating, and sys.argv scrubbing invariants
+    assert len(sys.argv) == 1, f"H2 violation: sys.argv was not scrubbed in main(): {sys.argv!r}"
     assert parse_launch_decision(["prog", "--self-test"], {}, 100).action == "run_modal"
     assert parse_launch_decision(
         ["prog", "--self-test"], {"YUBIKEY_ASKPASS_CLI": "1", "SSH_ASKPASS_PROMPT": "none"}, 100
     ).action == "run_modal"
+    assert parse_launch_decision(
+        ["prog", "--self-test", "extra"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    assert parse_launch_decision(
+        ["prog", "--unknown-flag"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    assert parse_launch_decision(
+        ["prog", "--help"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    assert parse_launch_decision(
+        ["prog", "Enter PIN", "--timeout", "10"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    dash_term = parse_launch_decision(
+        ["prog", "--timeout", "15", "--", "--literal-prompt"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    )
+    assert dash_term.action == "run_modal" and dash_term.config is not None
+    assert dash_term.config.prompt_text == "--literal-prompt" and dash_term.config.timeout_sec == 15
+    assert parse_launch_decision(
+        ["prog", "--", "Enter PIN", "extra"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
+    ).action == "invalid_args"
+    bare_watch = parse_launch_decision(["prog", "--watch-sk-helper"], {}, 100)
+    assert bare_watch.action == "early_exit" and bare_watch.exit_code == 0
     assert parse_launch_decision(
         ["prog", "--timeout", "foo", "Enter PIN"], {"YUBIKEY_ASKPASS_CLI": "1"}, 100
     ).action == "invalid_args"
@@ -2199,7 +2013,9 @@ def run_self_test() -> int:
 
     p_auth = ParsedPrompt.parse("Enter PIN for authenticator: ", trusted_caller=True)
     assert p_auth.is_hardware_fido_key and p_auth.is_authenticator_pin
-    assert PromptCopy.from_parsed(PromptMode.PIN, p_auth).subtitle == "Enter your FIDO2 authenticator PIN"
+    auth_copy = PromptCopy.from_parsed(PromptMode.PIN, p_auth)
+    assert auth_copy.subtitle == "Enter your FIDO2 authenticator PIN"
+    assert auth_copy.badge_primary == "FIDO2" and auth_copy.badge_suffix == "•  OpenSSH FIDO2"
 
     p_spoof_confirm = ParsedPrompt.parse(
         "Allow use of key fake-ED25519-SK SHA256:FAKEFP?\nKey fingerprint SHA256:REALFP.",
@@ -2231,64 +2047,83 @@ def run_self_test() -> int:
     )
     assert not p_phish.is_trusted_local_prompt and p_phish.is_untrusted_prompt
 
-    # 4. H5/H6/L1: Theme validation, conditional themes, CSS font sanitization, O_NOFOLLOW/FIFO/oversized/NUL reader
-    assert not is_valid_theme_name("../../etc/passwd")
-    assert not is_valid_theme_name("/dev/zero")
-    assert not is_valid_theme_name(".hidden")
-    assert is_valid_theme_name("Catppuccin Mocha")
-    assert _resolve_conditional_theme("light:DayTheme,dark:NightTheme", prefer_dark=True) == "NightTheme"
-    assert _resolve_conditional_theme("light:DayTheme,dark:NightTheme", prefer_dark=False) == "DayTheme"
+    # 4. Built-in Gruvbox Dark ThemeSpec & CSS-injection validation
+    assert GRUVBOX_DARK_THEME.source == "Gruvbox Dark"
+    assert GRUVBOX_DARK_THEME.background == "#282828"
+    assert GRUVBOX_DARK_THEME.surface == "#3c3836"
+    assert GRUVBOX_DARK_THEME.accent == "#83a598"
+    assert GRUVBOX_DARK_THEME.hardware_accent == "#8ec07c"
+    assert GRUVBOX_DARK_THEME.danger == "#fb4934"
 
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        themes = root / "themes"
-        themes.mkdir()
-        (themes / "Test Theme").write_text(
-            "background = #112233\nforeground = #ddeeff\npalette = 4=#4488cc\n",
-            encoding="utf-8",
-        )
-        cfg = root / "config"
-        cfg.write_text('theme = Test Theme\nfont-family = JetBrainsMono v2.3\n', encoding="utf-8")
-        resolved = resolve_ghostty_theme(
-            config_override=cfg, extra_theme_dirs=[themes], cli_mode=True, prefer_dark=True
-        )
-        assert resolved.background == "#112233" and resolved.accent == "#4488cc"
-        assert resolved.danger == "#cc3333"
-        assert resolved.font_family == "JetBrainsMono v2.3"
-        css = build_gtk_css(resolved)
-        assert "#112233" in css and "JetBrainsMono v2.3" in css and "#cc3333" in css
+    css = build_gtk_css(GRUVBOX_DARK_THEME)
+    for expected in (
+        "#282828",
+        "#3c3836",
+        "#ebdbb2",
+        "#83a598",
+        "#8ec07c",
+        "#fb4934",
+        '"JetBrainsMono Nerd Font"',
+        ".yk-card-danger",
+    ):
+        assert expected in css, f"Expected {expected!r} in generated GTK CSS"
 
-        bin_file = root / "nul.cfg"
-        bin_file.write_bytes(b"a\x00b")
-        assert _read_small_regular_file(bin_file) is None
+    evil_font_theme = ThemeSpec(
+        background=GRUVBOX_DARK_THEME.background,
+        surface=GRUVBOX_DARK_THEME.surface,
+        backdrop=GRUVBOX_DARK_THEME.backdrop,
+        foreground=GRUVBOX_DARK_THEME.foreground,
+        secondary=GRUVBOX_DARK_THEME.secondary,
+        border=GRUVBOX_DARK_THEME.border,
+        accent=GRUVBOX_DARK_THEME.accent,
+        accent_text=GRUVBOX_DARK_THEME.accent_text,
+        hardware_accent=GRUVBOX_DARK_THEME.hardware_accent,
+        danger=GRUVBOX_DARK_THEME.danger,
+        font_families=('Evil"; } .yk-fp { opacity: 0; } /*',),
+        source="InjectedFontTest",
+    )
+    evil_css = build_gtk_css(evil_font_theme)
+    assert "Evil" not in evil_css and "opacity: 0" not in evil_css
 
-        sym = root / "sym.cfg"
-        os.symlink(cfg, sym)
-        assert _read_small_regular_file(sym) is None
-        fifo = root / "fifo.cfg"
-        os.mkfifo(fifo, 0o600)
-        assert _read_small_regular_file(fifo) is None
-        big = root / "big.cfg"
-        big.write_bytes(b"A" * (MAX_CONFIG_BYTES + 16))
-        assert _read_small_regular_file(big) is None
+    bad_hex_theme = ThemeSpec(
+        background="red; } .yk-fp { opacity: 0; } /*",
+        surface=GRUVBOX_DARK_THEME.surface,
+        backdrop=GRUVBOX_DARK_THEME.backdrop,
+        foreground=GRUVBOX_DARK_THEME.foreground,
+        secondary=GRUVBOX_DARK_THEME.secondary,
+        border=GRUVBOX_DARK_THEME.border,
+        accent=GRUVBOX_DARK_THEME.accent,
+        accent_text=GRUVBOX_DARK_THEME.accent_text,
+        hardware_accent=GRUVBOX_DARK_THEME.hardware_accent,
+        danger=GRUVBOX_DARK_THEME.danger,
+        font_families=GRUVBOX_DARK_THEME.font_families,
+        source="InjectedHexTest",
+    )
+    try:
+        build_gtk_css(bad_hex_theme)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("build_gtk_css did not reject invalid hex color")
 
-        bad_cfg = root / "bad_config"
-        bad_cfg.write_text(
-            'theme = Test Theme\nfont-family = Evil"; } .yk-fp { opacity: 0; } /*\n',
-            encoding="utf-8",
-        )
-        bad_resolved = resolve_ghostty_theme(
-            config_override=bad_cfg, extra_theme_dirs=[themes], cli_mode=True, prefer_dark=True
-        )
-        assert bad_resolved.font_family is None
-        bad_css = build_gtk_css(bad_resolved)
-        assert "Evil" not in bad_css and "opacity: 0" not in bad_css
+    for bad_kw in (
+        {"background": "#282828\n"},
+        {"backdrop": "rgba(256, 0, 0, 0.5)"},
+        {"backdrop": "rgba(20, 22, 23, 0.55)\n"},
+    ):
+        kw = {k: getattr(GRUVBOX_DARK_THEME, k) for k in GRUVBOX_DARK_THEME.__dataclass_fields__}
+        kw.update(bad_kw)
+        try:
+            build_gtk_css(ThemeSpec(**kw))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"build_gtk_css did not reject {bad_kw!r}")
 
-        fallback_css = build_gtk_css(
-            ResolvedTheme(None, None, None, None, None, None, None, None, None, None, "System")
-        )
-        assert "#" not in fallback_css, "Fallback CSS must not hardcode hex colors"
-        assert ".yk-card-danger" in fallback_css and "@error_color" in fallback_css
+    nl_font_kw = {k: getattr(GRUVBOX_DARK_THEME, k) for k in GRUVBOX_DARK_THEME.__dataclass_fields__}
+    nl_font_kw["font_families"] = ("JetBrains Mono\n",)
+    nl_font_css = build_gtk_css(ThemeSpec(**nl_font_kw))
+    assert "JetBrains Mono" not in nl_font_css and "font-family: monospace;" in nl_font_css
 
     # 5. Watch pipe reader & broken-pipe PIN emission checks
     pr_fd, pw_fd = os.pipe()
@@ -2313,8 +2148,11 @@ def run_self_test() -> int:
 # ---------------------------------------------------------------------------
 
 def main(argv: list[str]) -> int:
+    raw_argv = list(argv)
+    # H2: Scrub sys.argv immediately so downstream libraries (e.g. PyGObject Gtk.init_check) never parse argv[1:]
+    sys.argv = [raw_argv[0]] if raw_argv else ["yubikey-ssh-askpass"]
     orig_ppid = os.getppid()
-    decision = parse_launch_decision(argv, dict(os.environ), orig_ppid)
+    decision = parse_launch_decision(raw_argv, dict(os.environ), orig_ppid)
 
     if decision.action == "self_test":
         return run_self_test()
@@ -2376,7 +2214,13 @@ def main(argv: list[str]) -> int:
         latched = found
         lifecycle.latched = latched
 
+    if cfg.check_direct_ppid and (os.getppid() <= 1 or os.getppid() != orig_ppid):
+        return 1
+
     import_systemd_display_env()
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        _log_err("no DISPLAY or WAYLAND_DISPLAY available; failing closed")
+        return 1
     attach_sleep_lock_monitors(lifecycle)
     parsed = ParsedPrompt.parse(
         effective_prompt,
@@ -2390,7 +2234,7 @@ def main(argv: list[str]) -> int:
         if code is not None:
             return code
 
-    theme = resolve_ghostty_theme(cli_mode=cfg.cli_mode)
+    theme = GRUVBOX_DARK_THEME
     return run_gtk_backend(cfg.mode, parsed, copy, theme, lifecycle, latched, trusted_caller, cfg.cli_mode)
 
 

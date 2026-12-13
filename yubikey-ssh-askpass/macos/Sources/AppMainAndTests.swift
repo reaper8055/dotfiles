@@ -17,7 +17,7 @@ private func renderOffscreenPreviews(to outDir: String) -> Int32 {
         return 1
     }
 
-    let style = ThemeStyle.resolve(cliMode: true)
+    let style = ThemeStyle.gruvboxDark
     let appearance = NSAppearance(named: style.isDark ? .darkAqua : .aqua)
 
     let samples: [(filename: String, mode: AskpassMode, prompt: String)] = [
@@ -86,17 +86,18 @@ private func renderOffscreenPreviews(to outDir: String) -> Int32 {
             samplesPerPixel: 4,
             hasAlpha: true,
             isPlanar: false,
-            colorSpaceName: .deviceRGB,
+            colorSpaceName: .calibratedRGB,
             bytesPerRow: 0,
             bitsPerPixel: 0
         ) else {
             fputs("Failed to allocate bitmap rep for \(sample.filename)\n", stderr)
             return 1
         }
-        rep.size = canvasSize
-        container.cacheDisplay(in: container.bounds, to: rep)
+        let srgbRep = rep.retagging(with: .sRGB) ?? rep
+        srgbRep.size = canvasSize
+        container.cacheDisplay(in: container.bounds, to: srgbRep)
 
-        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+        guard let pngData = srgbRep.representation(using: .png, properties: [:]) else {
             fputs("Failed to encode PNG for \(sample.filename)\n", stderr)
             return 1
         }
@@ -215,6 +216,50 @@ private func runPureSelfTests() -> Int32 {
         return failTest("Empty PIN fallback was not neutralized")
     }
 
+    // L1: Unknown CLI flags, arity checks, trailing args, `--` terminator, & bare `--watch-sk-helper`
+    guard case .invalidArguments = parseLaunchDecision(
+        args: ["--help"],
+        env: ["YUBIKEY_ASKPASS_CLI": "1"],
+        origPPID: 100
+    ) else {
+        return failTest("L1 violation: unknown --help CLI option was not rejected")
+    }
+    guard case .invalidArguments = parseLaunchDecision(
+        args: ["--self-test", "extra"],
+        env: ["YUBIKEY_ASKPASS_CLI": "1"],
+        origPPID: 100
+    ) else {
+        return failTest("L1 violation: --self-test with extra arg was not rejected")
+    }
+    guard case .invalidArguments = parseLaunchDecision(
+        args: ["--render-preview"],
+        env: ["YUBIKEY_ASKPASS_CLI": "1"],
+        origPPID: 100
+    ) else {
+        return failTest("L1 violation: --render-preview missing output-dir was not rejected")
+    }
+    guard case .invalidArguments = parseLaunchDecision(
+        args: ["Enter PIN:", "trailing"],
+        env: ["YUBIKEY_ASKPASS_CLI": "1"],
+        origPPID: 100
+    ) else {
+        return failTest("L1 violation: trailing CLI argument after prompt was not rejected")
+    }
+    let dashTerminated = parseLaunchDecision(
+        args: ["--timeout", "15", "--", "--literal-prompt"],
+        env: ["YUBIKEY_ASKPASS_CLI": "1"],
+        origPPID: 100
+    )
+    guard case .runModal(let dashCfg) = dashTerminated,
+          dashCfg.promptText == "--literal-prompt",
+          dashCfg.timeoutSeconds == 15
+    else {
+        return failTest("L1 violation: `--` option terminator failed to preserve leading-dash prompt")
+    }
+    guard case .earlyExit(0) = parseLaunchDecision(args: ["--watch-sk-helper"], env: [:], origPPID: 100) else {
+        return failTest("L1 violation: bare --watch-sk-helper did not return .earlyExit(0)")
+    }
+
     // 4. H2/M1: Real OpenSSH 10.6p2 prompt matrix, comment/FP spoofing, Bidi/control stripping & size cap
     let touchCert = ParsedPrompt(
         raw: "Confirm user presence for key ECDSA-SK-CERT SHA256:DzP8vl1HKuFfr3VBk373vgrxWEq91fq7vtXJEA0POD5\nfor github.com",
@@ -256,13 +301,34 @@ private func runPureSelfTests() -> Int32 {
         return failTest("M1 violation: >4096-byte prompt was not clamped")
     }
 
-    // Standalone ssh-keygen -Y sign PIN prompt (no fingerprint)
+    // L2: Multi-byte UTF-8 boundary truncation must never emit U+FFFD replacement chars
+    let multiByteSample = "ABCDé•🔑XYZ" // 'é' (2B), '•' (3B), '🔑' (4B)
+    for limit in 1...16 {
+        let truncated = sanitizePromptText(multiByteSample, maxUTF8Bytes: limit)
+        guard truncated.utf8.count <= limit, !truncated.contains("\u{FFFD}") else {
+            return failTest("L2 violation: UTF-8 boundary truncation at \(limit)B emitted U+FFFD or exceeded limit")
+        }
+    }
+    let boundary4096 = String(repeating: "A", count: AskpassConstants.maxPromptBytes - 2) + "🔑"
+    let clamped4096 = sanitizePromptText(boundary4096)
+    guard clamped4096.utf8.count == AskpassConstants.maxPromptBytes - 2, !clamped4096.contains("\u{FFFD}") else {
+        return failTest("L2 violation: 4096-byte mid-emoji truncation emitted U+FFFD")
+    }
+
+    // Standalone ssh-keygen -Y sign PIN prompt (no fingerprint) & ssh-add -K authenticator PIN badge
     let standaloneSkPin = ParsedPrompt(raw: "Enter PIN for ED25519-SK key: ", trustedCaller: true)
     guard standaloneSkPin.isTrustedLocalPrompt && standaloneSkPin.isHardwareFidoKey,
           standaloneSkPin.isPINPrompt && !standaloneSkPin.requiresTouchAfterPIN,
           standaloneSkPin.keyType == "ED25519-SK" && standaloneSkPin.fingerprint == nil
     else {
         return failTest("H2 violation: standalone ssh-keygen -Y sign PIN prompt failed")
+    }
+    let authPin = ParsedPrompt(raw: "Enter PIN for authenticator: ", trustedCaller: true)
+    let authPinVM = PromptCardViewModel(mode: .pin, parsed: authPin)
+    guard authPin.isTrustedLocalPrompt && authPin.isHardwareFidoKey && authPin.isAuthenticatorPIN,
+          authPinVM.badgePrimary == "FIDO2" && authPinVM.badgeSuffix == "•  OpenSSH FIDO2"
+    else {
+        return failTest("L2 violation: authenticator PIN prompt missing FIDO2 badge")
     }
 
     // Other 4 real OpenSSH 10.6p2 local prompts
@@ -332,72 +398,18 @@ private func runPureSelfTests() -> Int32 {
         return failTest("Phishing keyboard-interactive prompt bypassed anchored attestation!")
     }
 
-    // 5. H5/L1: Theme validation, Ghostty parser, & O_NOFOLLOW/FIFO/oversized/NUL reader
-    guard !isValidThemeName("../../etc/passwd"),
-          !isValidThemeName("/dev/zero"),
-          !isValidThemeName(".hidden"),
-          isValidThemeName("Catppuccin Mocha")
+    // 5. Built-in Gruvbox Dark theme & typography invariants (zero runtime config I/O)
+    let gruvbox = ThemeStyle.gruvboxDark
+    guard gruvbox.isDark,
+          gruvbox.sourceLabel == "Gruvbox Dark",
+          !gruvbox.fontFamilies.isEmpty,
+          gruvbox.cardBackground != gruvbox.surfaceBackground,
+          gruvbox.accent != gruvbox.danger,
+          gruvbox.hardwareAccent != gruvbox.danger,
+          gruvbox.monoFont(size: 13, weight: .medium).pointSize == 13,
+          gruvbox.uiFont(size: 16, weight: .bold).pointSize == 16
     else {
-        return failTest("Theme name traversal validation failed")
-    }
-
-    let parsedGhostty = GhosttyConfigParser.parse(content: """
-    # comment
-    theme = light:DayTheme,dark:NightTheme
-    font-family = "JetBrainsMono Nerd Font"
-    palette = 4=#89b4fa
-    background = #1e1e2e
-    """)
-    guard parsedGhostty.values["theme"] == "light:DayTheme,dark:NightTheme",
-          parsedGhostty.firstFontFamily == "JetBrainsMono Nerd Font",
-          parsedGhostty.palette[4] == "#89b4fa",
-          GhosttyConfigParser.resolveConditionalTheme("light:DayTheme,dark:NightTheme", isDark: true) == "NightTheme",
-          GhosttyConfigParser.resolveConditionalTheme("light:DayTheme,dark:NightTheme", isDark: false) == "DayTheme",
-          ThemeStyle.colorFromHex("#89b4fa") != nil,
-          ThemeStyle.colorFromHex("not-a-color") == nil
-    else {
-        return failTest("GhosttyConfigParser pure parsing or conditional theme test failed")
-    }
-
-    let tmpDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("yk-selftest-\(getpid())-\(UInt64.random(in: 0...UInt64.max))")
-    do {
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-    } catch {
-        return failTest("Failed to create temp dir for readSmallRegularFile test")
-    }
-    defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-    let regURL = tmpDir.appendingPathComponent("ok.cfg")
-    try? "background = #112233\n".write(to: regURL, atomically: true, encoding: .utf8)
-    guard readSmallRegularFile(at: regURL.path) == "background = #112233\n" else {
-        return failTest("readSmallRegularFile failed on valid regular file")
-    }
-
-    let nulURL = tmpDir.appendingPathComponent("bin.cfg")
-    try? Data([0x61, 0x00, 0x62]).write(to: nulURL)
-    guard readSmallRegularFile(at: nulURL.path) == nil else {
-        return failTest("L1 violation: readSmallRegularFile accepted NUL-containing binary file")
-    }
-
-    let symURL = tmpDir.appendingPathComponent("link.cfg")
-    try? FileManager.default.createSymbolicLink(at: symURL, withDestinationURL: regURL)
-    guard readSmallRegularFile(at: symURL.path) == nil else {
-        return failTest("readSmallRegularFile did not reject symlink (O_NOFOLLOW)")
-    }
-
-    let fifoURL = tmpDir.appendingPathComponent("pipe.cfg")
-    if mkfifo(fifoURL.path, 0o600) == 0 {
-        guard readSmallRegularFile(at: fifoURL.path) == nil else {
-            return failTest("readSmallRegularFile did not reject FIFO")
-        }
-    }
-
-    let bigURL = tmpDir.appendingPathComponent("big.cfg")
-    let bigData = Data(repeating: 0x41, count: AskpassConstants.maxConfigBytes + 16)
-    try? bigData.write(to: bigURL)
-    guard readSmallRegularFile(at: bigURL.path) == nil else {
-        return failTest("readSmallRegularFile did not reject oversized file")
+        return failTest("Built-in Gruvbox Dark ThemeStyle invariant check failed")
     }
 
     return 0
@@ -415,7 +427,7 @@ private func runAppKitSelfTests() -> Int32 {
         raw: "Enter PIN and confirm user presence for ED25519-SK key SHA256:DzP8vl1HKuFfr3VBk373vgrxWEq91fq7vtXJEA0POD5: ",
         trustedCaller: true
     )
-    let style = ThemeStyle.resolve(cliMode: true)
+    let style = ThemeStyle.gruvboxDark
     let frame = NSScreen.screens.first?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
     let overlay = OverlayWindow(
         frame: frame,
@@ -571,7 +583,7 @@ struct YubiKeyAskpassMain {
         let finalLatched = latchedHelper
 
         MainActor.assumeIsolated {
-            let style = ThemeStyle.resolve(cliMode: config.isCliMode)
+            let style = ThemeStyle.gruvboxDark
             let app = NSApplication.shared
             let controller = AskpassController(
                 mode: config.mode,

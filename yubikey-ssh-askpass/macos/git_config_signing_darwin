@@ -3,4 +3,5 @@
     program = ~/.local/libexec/yubikey-git-ssh-sign
 
 [core]
+    # On Intel Macs (x86_64 Homebrew), change to /usr/local/bin/ssh
     sshCommand = /opt/homebrew/bin/ssh

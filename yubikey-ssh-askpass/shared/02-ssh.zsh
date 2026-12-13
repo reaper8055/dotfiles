@@ -43,13 +43,17 @@ yk-load() {
     fi
 
     if [[ -n "$askpass_bin" && -x "$askpass_bin" && -z "${SSH_CONNECTION:-}" ]]; then
-        if [[ -f "$stub" ]]; then
+        if (( $# > 0 )); then
+            SSH_ASKPASS="$askpass_bin" SSH_ASKPASS_REQUIRE="force" "$ssh_add_bin" "$@"
+        elif [[ -f "$stub" ]]; then
             SSH_ASKPASS="$askpass_bin" SSH_ASKPASS_REQUIRE="force" "$ssh_add_bin" "$stub"
         else
             SSH_ASKPASS="$askpass_bin" SSH_ASKPASS_REQUIRE="force" "$ssh_add_bin" -K
         fi
     else
-        if [[ -f "$stub" ]]; then
+        if (( $# > 0 )); then
+            "$ssh_add_bin" "$@"
+        elif [[ -f "$stub" ]]; then
             "$ssh_add_bin" "$stub"
         else
             "$ssh_add_bin" -K

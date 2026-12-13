@@ -7,6 +7,14 @@ set -eu
 umask 077
 
 _canon_path() {
+    for _rl in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink; do
+        if [ -x "$_rl" ] && "$_rl" -f -- "$1" 2>/dev/null; then
+            return 0
+        fi
+    done
+    if [ -x /usr/bin/python3 ] && /usr/bin/python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null; then
+        return 0
+    fi
     readlink -f -- "$1" 2>/dev/null || python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || true
 }
 
@@ -25,8 +33,10 @@ trap 'rm -rf "$TMP_LINK"' EXIT
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 
+_has_tmux=0
 _has_remote=0
 if command -v tmux >/dev/null 2>&1; then
+    _has_tmux=1
     if [ -n "$SESSION_TARGET" ]; then
         tmux show-environment -t "$SESSION_TARGET" SSH_CONNECTION 2>/dev/null | grep -q '^SSH_CONNECTION=' && _has_remote=1 || true
     else
@@ -48,4 +58,12 @@ if [ "$_has_remote" -eq 1 ] && [ -n "$_canon_fwd" ] && [ -S "$_canon_fwd" ] && [
     ln -snf "$FWD_SOCK" "$TMP_LINK" && mv -f "$TMP_LINK" "$TMUX_SOCK"
 else
     ln -snf "$LOCAL_SOCK" "$TMP_LINK" && mv -f "$TMP_LINK" "$TMUX_SOCK"
+fi
+
+if [ "$_has_tmux" -eq 1 ]; then
+    if [ -n "$SESSION_TARGET" ]; then
+        tmux set-environment -t "$SESSION_TARGET" SSH_AUTH_SOCK "$TMUX_SOCK" 2>/dev/null || true
+    else
+        tmux set-environment -g SSH_AUTH_SOCK "$TMUX_SOCK" 2>/dev/null || true
+    fi
 fi

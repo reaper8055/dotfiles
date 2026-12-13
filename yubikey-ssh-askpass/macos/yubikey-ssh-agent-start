@@ -35,9 +35,9 @@ fi
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 
-# Publish SSH_AUTH_SOCK to Aqua GUI apps and explicitly clear any legacy global SSH_ASKPASS* vars
+# Publish SSH_AUTH_SOCK to Aqua GUI apps and explicitly clear any legacy global SSH_ASKPASS* / SSH_SK_HELPER vars
 launchctl setenv SSH_AUTH_SOCK "$SOCKET" >/dev/null 2>&1 || true
-launchctl unsetenv SSH_ASKPASS SSH_ASKPASS_REQUIRE >/dev/null 2>&1 || true
+launchctl unsetenv SSH_ASKPASS SSH_ASKPASS_REQUIRE SSH_SK_HELPER >/dev/null 2>&1 || true
 
 # Remove any stale socket, symlink, FIFO, or regular file so ssh-agent never crash-loops under KeepAlive
 if [ -e "$SOCKET" ] || [ -L "$SOCKET" ]; then

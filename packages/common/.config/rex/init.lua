@@ -16,6 +16,45 @@ local function prefix(key, action, args)
   rex.bind(P .. key, action, args)
 end
 
+-- confirm-before: tmux asks "kill-pane? (y/n)" before x and &.
+-- Rex prompts can't take a single key, so type y then Return to confirm;
+-- Return alone, n or Escape cancels (Enter picks "no", which is listed first).
+-- The close goes straight to the server (block.close / session.close_window):
+-- a client action queued after a prompt is dropped. undoable = true keeps
+-- Rex's Undo Close working for about a minute.
+local CLOSE = {
+  pane = function(ctx)
+    return rex.call("block.close", {
+      session_id = ctx.session_id, block_id = ctx.block_id, undoable = true,
+    })
+  end,
+  window = function(ctx)
+    return rex.call("session.close_window", {
+      session_id = ctx.session_id, undoable = true,
+    })
+  end,
+}
+
+rex.action{
+  name = "confirm_close",
+  title = "Confirm Before Closing",
+  args = { target = "string" },
+  run = function(ctx, args)
+    local what = args.target == "window" and "kill-window" or "kill-pane"
+    local answer = rex.ui.pick{
+      title = what .. "? (y/n)",
+      placeholder = "y to confirm",
+      items = {
+        { id = "n", title = "n  no" },
+        { id = "y", title = "y  yes, " .. what },
+      },
+    }
+    if answer ~= "y" then return end
+    local ok, err = CLOSE[args.target](ctx)
+    if ok == nil then rex.log("warn", what .. " failed: " .. tostring(err)) end
+  end,
+}
+
 -- bind C-Space send-prefix
 prefix("ctrl+space", "pane.send_key", { key = "ctrl+space" })
 
@@ -28,21 +67,27 @@ prefix("c", "client.tab.new")                                -- bind c  new-wind
 -- tmux defaults kept for muscle memory
 prefix("n", "client.tab.next")
 prefix("p", "client.tab.previous")
-prefix("l", "client.tab.back.in_session")                    -- last-window
+prefix("l", "client.navigate.back")                          -- last-window
 for i = 1, 9 do                                              -- base-index 1
   prefix(tostring(i), "client.tab.goto", { index = i })
 end
 prefix(",", "client.tab.rename")
-prefix("shift+7", "client.tab.close")                        -- &  kill-window
+prefix("shift+7", "confirm_close", { target = "window" })   -- &
 prefix("z", "pane.zoom")
-prefix("x", "pane.close")
+prefix("x", "confirm_close", { target = "pane" })
 prefix("o", "pane.focus_next")
-prefix(";", "pane.focus_back.in_tab")                        -- last-pane
+prefix(";", "client.navigate.back")                          -- last-pane
 prefix("left", "pane.focus.left")
 prefix("down", "pane.focus.down")
 prefix("up", "pane.focus.up")
 prefix("right", "pane.focus.right")
 prefix("[", "pane.copy_mode.enter")                          -- copy mode is vi-style
+prefix("]", "pane.paste")                                    -- paste-buffer
+prefix("w", "pane.go_to")                                    -- choose-tree (windows/panes)
+prefix("shift+1", "pane.move_to_new_tab")                    -- !  break-pane
+prefix("shift+[", "pane.move.left")                          -- {  swap-pane (closest Rex move)
+prefix("shift+]", "pane.move.right")                         -- }  swap-pane (closest Rex move)
+prefix("d", "client.window.close")                           -- detach: session keeps running
 prefix("shift+;", "client.palette.toggle")                   -- :  command-prompt
 
 -- Sessions (tmux defaults + tmux-sessionist)
@@ -50,7 +95,7 @@ prefix("s", "session.switch")
 prefix("g", "session.switch")                                -- sessionist: goto
 prefix("shift+c", "session.new")                             -- sessionist: new
 prefix("shift+x", "session.close")                           -- sessionist: kill
-prefix("shift+s", "session.back")                            -- sessionist: last
+prefix("shift+s", "client.navigate.back")                    -- sessionist: last
 prefix("shift+4", "session.rename")                          -- $
 prefix("shift+9", "session.previous")                        -- (
 prefix("shift+0", "session.next")                            -- )
@@ -86,7 +131,7 @@ end
 -- pane and queued client actions run after the action returns.
 local FOCUS = {
   left = "pane.focus.left", down = "pane.focus.down",
-  up = "pane.focus.up", right = "pane.focus.right", last = "pane.focus_back.in_tab",
+  up = "pane.focus.up", right = "pane.focus.right", last = "client.navigate.back",
 }
 
 rex.action{

@@ -52,6 +52,7 @@ final class AskpassController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private var focusAttempts: Int = 0
     private var focusLimiter = FocusRateLimiter()
     private var focusReassertPending: Bool = false
+    private var didAcquireSecureInputRef: Bool = false
     private var secureInputActive: Bool = false
     private var didPromoteToRegular: Bool = false
     private var skHelperExitSource: DispatchSourceProcess?
@@ -102,12 +103,12 @@ final class AskpassController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         // Enable Secure Keyboard Entry (protects both PIN typing & touch modal from CGEventTaps)
         let secStatus = EnableSecureEventInput()
         if secStatus == noErr {
-            secureInputActive = true
+            didAcquireSecureInputRef = true
             Lifecycle.setSecureInputEnabled(true)
         } else {
-            secureInputActive = false
             logDiagnostic("EnableSecureEventInput failed with OSStatus \(secStatus)")
         }
+        secureInputActive = (secStatus == noErr && IsSecureEventInputEnabled())
 
         buildUI()
         installSystemObservers()
@@ -462,12 +463,17 @@ final class AskpassController: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     @objc private func handleRetrySecureInput() {
         guard !secureInputActive else { return }
-        let secStatus = EnableSecureEventInput()
-        if secStatus == noErr {
-            secureInputActive = true
-            Lifecycle.setSecureInputEnabled(true)
+        if didAcquireSecureInputRef {
+            secureInputActive = IsSecureEventInputEnabled()
         } else {
-            logDiagnostic("Retry EnableSecureEventInput failed with OSStatus \(secStatus)")
+            let secStatus = EnableSecureEventInput()
+            if secStatus == noErr {
+                didAcquireSecureInputRef = true
+                Lifecycle.setSecureInputEnabled(true)
+            } else {
+                logDiagnostic("Retry EnableSecureEventInput failed with OSStatus \(secStatus)")
+            }
+            secureInputActive = (secStatus == noErr && IsSecureEventInputEnabled())
         }
         updatePinFieldEditability()
     }

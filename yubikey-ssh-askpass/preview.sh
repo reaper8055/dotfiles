@@ -84,8 +84,16 @@ cmd_touch() {
     local wait_mode=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --seconds) seconds="$2"; shift 2 ;;
+            --seconds)
+                if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "Invalid or missing positive integer for --seconds" >&2
+                    exit 2
+                fi
+                seconds="$2"
+                shift 2
+                ;;
             --wait)    wait_mode=true; shift ;;
+            -h|--help) usage; exit 0 ;;
             *) echo "Unknown option: $1" >&2; exit 2 ;;
         esac
     done
@@ -95,8 +103,10 @@ cmd_touch() {
 
     if $wait_mode; then
         printf 'Launching live Touch modal (press Esc to cancel; 35s hard watchdog)...\n'
+        local rc=0
         YUBIKEY_ASKPASS_CLI=1 SSH_ASKPASS_PROMPT=none "$bin" \
-            "Confirm user presence for key ED25519-SK $SAMPLE_FP" || true
+            "Confirm user presence for key ED25519-SK $SAMPLE_FP" || rc=$?
+        printf 'Touch modal exited (status %d).\n' "$rc"
     else
         printf 'Launching live Touch modal (auto-dismissing via SIGTERM in %ss; press Esc anytime)...\n' "$seconds"
         trap cleanup_touch INT TERM EXIT
@@ -130,7 +140,15 @@ cmd_pin() {
     local timeout=20
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --timeout) timeout="$2"; shift 2 ;;
+            --timeout)
+                if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "Invalid or missing positive integer for --timeout" >&2
+                    exit 2
+                fi
+                timeout="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
             *) echo "Unknown option: $1" >&2; exit 2 ;;
         esac
     done
@@ -162,7 +180,15 @@ cmd_confirm() {
     local timeout=20
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --timeout) timeout="$2"; shift 2 ;;
+            --timeout)
+                if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "Invalid or missing positive integer for --timeout" >&2
+                    exit 2
+                fi
+                timeout="$2"
+                shift 2
+                ;;
+            -h|--help) usage; exit 0 ;;
             *) echo "Unknown option: $1" >&2; exit 2 ;;
         esac
     done
@@ -182,37 +208,56 @@ cmd_confirm() {
 }
 
 cmd_render() {
+    local out_dir="$ROOT_DIR/build/previews"
+    if [[ $# -gt 0 ]]; then
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            -*) echo "Unknown option: $1" >&2; exit 2 ;;
+        esac
+        if [[ $# -gt 1 ]]; then
+            echo "Unexpected argument: $2" >&2
+            exit 2
+        fi
+        out_dir="$1"
+    fi
     if [[ "$OSTYPE" != darwin* ]]; then
         echo "render mode is only supported on macOS" >&2
         exit 1
     fi
-    local out_dir="${1:-$ROOT_DIR/build/previews}"
     local bin
     bin="$(resolve_askpass_bin)"
 
-    local extra_cfg=""
-    if [[ ! -r "${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config" && -r "$DOTFILES_DIR/packages/common/.config/ghostty/config" ]]; then
-        extra_cfg="$DOTFILES_DIR/packages/common/.config/ghostty/config"
-    fi
-
-    if [[ -n "$extra_cfg" ]]; then
-        YUBIKEY_ASKPASS_CLI=1 GHOSTTY_CONFIG_PATH="$extra_cfg" "$bin" --render-preview "$out_dir"
-    else
-        YUBIKEY_ASKPASS_CLI=1 "$bin" --render-preview "$out_dir"
-    fi
+    YUBIKEY_ASKPASS_CLI=1 "$bin" --render-preview "$out_dir"
     printf 'Rendered previews to %s:\n' "$out_dir"
-    ls -lh "$out_dir"/preview-*.png
+    ls -lh -- "$out_dir"/preview-*.png
 }
 
 cmd_live_ssh() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            -*) echo "Unknown option: $1" >&2; exit 2 ;;
+            *)  echo "Unexpected argument: $1" >&2; exit 2 ;;
+        esac
+    done
+
     local bin
     bin="$(resolve_askpass_bin)"
 
     local ssh_agent_bin ssh_add_bin ssh_keygen_bin
     if [[ "$OSTYPE" == darwin* ]]; then
-        ssh_agent_bin="/opt/homebrew/bin/ssh-agent"
-        ssh_add_bin="/opt/homebrew/bin/ssh-add"
-        ssh_keygen_bin="/opt/homebrew/bin/ssh-keygen"
+        if [[ -x /opt/homebrew/bin/ssh-agent ]]; then
+            ssh_agent_bin="/opt/homebrew/bin/ssh-agent"
+            ssh_add_bin="/opt/homebrew/bin/ssh-add"
+            ssh_keygen_bin="/opt/homebrew/bin/ssh-keygen"
+        elif [[ -x /usr/local/bin/ssh-agent ]]; then
+            ssh_agent_bin="/usr/local/bin/ssh-agent"
+            ssh_add_bin="/usr/local/bin/ssh-add"
+            ssh_keygen_bin="/usr/local/bin/ssh-keygen"
+        else
+            echo "Homebrew OpenSSH not found in /opt/homebrew/bin or /usr/local/bin" >&2
+            exit 1
+        fi
     else
         ssh_agent_bin="$(command -v ssh-agent)"
         ssh_add_bin="$(command -v ssh-add)"

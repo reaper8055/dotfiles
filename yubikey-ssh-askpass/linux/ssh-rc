@@ -8,6 +8,14 @@
 # 2. Preserves sshd(8) X11 forwarding xauth cookie setup with strict input validation (zero stdout).
 
 _canon_path() {
+    for _rl in /usr/bin/readlink /bin/readlink /run/current-system/sw/bin/readlink; do
+        if [ -x "$_rl" ] && "$_rl" -f -- "$1" 2>/dev/null; then
+            return 0
+        fi
+    done
+    if [ -x /usr/bin/python3 ] && /usr/bin/python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null; then
+        return 0
+    fi
     readlink -f -- "$1" 2>/dev/null || python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || true
 }
 

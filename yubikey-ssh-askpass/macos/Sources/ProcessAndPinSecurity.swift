@@ -83,9 +83,11 @@ func isSameUIDProcess(_ pid: pid_t) -> Bool {
 // MARK: - Caller Attestation & Race-Safe Sibling ssh-sk-helper Discovery
 
 func isTrustedOpenSSHCaller(ppid: pid_t, cliMode: Bool) -> Bool {
-    // Always reject direct outbound `ssh` parent even if YUBIKEY_ASKPASS_CLI=1 leaked into shell env
+    // Always reject direct outbound client/VCS parents even if YUBIKEY_ASKPASS_CLI=1 leaked into shell env
     if let parentPath = processPath(for: ppid),
-       URL(fileURLWithPath: parentPath).lastPathComponent == "ssh"
+       ["ssh", "sftp", "scp", "git", "git-remote-https"].contains(
+           URL(fileURLWithPath: parentPath).lastPathComponent
+       )
     {
         return false
     }
@@ -235,15 +237,26 @@ func spawnDetachedWatcher(
         logDiagnostic("pipe() failed while spawning post-PIN watcher")
         return
     }
-    let readFD = pipeFDs[0]
+    var readFD = pipeFDs[0]
     let writeFD = pipeFDs[1]
+    if readFD < 3 {
+        let dupFD = Darwin.fcntl(readFD, F_DUPFD_CLOEXEC, 3)
+        _ = Darwin.close(readFD)
+        guard dupFD >= 3 else {
+            _ = Darwin.close(writeFD)
+            logDiagnostic("fcntl(F_DUPFD_CLOEXEC) failed while spawning post-PIN watcher")
+            return
+        }
+        readFD = dupFD
+    } else {
+        // Mark parent's readFD CLOEXEC and explicitly inherit it only in the spawned watcher
+        let rFlags = Darwin.fcntl(readFD, F_GETFD)
+        if rFlags != -1 {
+            _ = Darwin.fcntl(readFD, F_SETFD, rFlags | FD_CLOEXEC)
+        }
+    }
     defer { _ = Darwin.close(readFD) }
 
-    // Mark parent's readFD CLOEXEC and explicitly inherit it only in the spawned watcher
-    let rFlags = Darwin.fcntl(readFD, F_GETFD)
-    if rFlags != -1 {
-        _ = Darwin.fcntl(readFD, F_SETFD, rFlags | FD_CLOEXEC)
-    }
     let wFlags = Darwin.fcntl(writeFD, F_GETFL)
     if wFlags != -1 {
         _ = Darwin.fcntl(writeFD, F_SETFL, wFlags | O_NONBLOCK)
